@@ -7,6 +7,7 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 - Diagnostics from tree-sitter `ERROR`/`MISSING` nodes
 - `textDocument/documentSymbol` for `::CLASS`, `::METHOD`, `::ROUTINE`, `::ATTRIBUTE`, `::CONSTANT`, labels
 - `textDocument/definition` (case-insensitive, single-file)
+- `textDocument/formatting` (conservative indentation formatter)
 - Optional `--regina-check` pass on save for classic Rexx
 
 ## Install

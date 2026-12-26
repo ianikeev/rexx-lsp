@@ -3,7 +3,7 @@
 
 Speaks the same wire protocol Eglot speaks (Content-Length framing on
 stdio), exercising initialize -> didOpen -> documentSymbol ->
-definition -> shutdown -> exit.
+definition -> formatting -> shutdown -> exit.
 
 The client runs a background pump thread that demultiplexes the
 stream: responses are matched to requests by id, stray server->client
@@ -159,6 +159,7 @@ def test_full_session(server, tmp_path):
     caps = result["capabilities"]
     assert caps.get("documentSymbolProvider")
     assert caps.get("definitionProvider")
+    assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
 
     # -- didOpen + diagnostics notification ----------------------------
@@ -198,6 +199,31 @@ def test_full_session(server, tmp_path):
     locations = result if isinstance(result, list) else [result]
     assert locations, "definition must resolve to ::routine FOO"
     assert all(loc["uri"] == uri for loc in locations)
+
+    # -- formatting -----------------------------------------------------
+    messy_uri = (tmp_path / "messy.rex").as_uri()
+    messy = (
+        "::routine foo\n"
+        "say 'x'\n"
+        "do i = 1 to 2\n"
+        "say i\n"
+        "end\n"
+    )
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": messy_uri, "languageId": "rexx", "version": 1,
+            "text": messy,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", messy_uri)
+    edits = server.request("textDocument/formatting", {
+        "textDocument": {"uri": messy_uri},
+        "options": {"tabSize": 2, "insertSpaces": True},
+    })
+    assert edits
+    formatted = edits[0]["newText"]
+    assert "  say 'x'" in formatted
+    assert "    say i" in formatted
 
     # -- shutdown / exit -------------------------------------------------
     result = server.request("shutdown", {})

@@ -17,7 +17,7 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from tree_sitter import Language, Parser, Tree
 
-from rexx_lsp import analysis, regina
+from rexx_lsp import analysis, formatting, regina
 from rexx_lsp.grammar import load_language
 
 logger = logging.getLogger(__name__)
@@ -117,6 +117,22 @@ def create_server(
         word = analysis.word_at(st.text, point)
         return analysis.definitions_at(st.tree, st.text, word, uri)
 
+    @server.feature(types.TEXT_DOCUMENT_FORMATTING)
+    def format_document(
+        ls: LanguageServer,
+        params: types.DocumentFormattingParams,
+    ) -> list[types.TextEdit]:
+        doc = ls.workspace.get_text_document(params.text_document.uri)
+        original = doc.source
+        formatted = formatting.format_text(
+            original,
+            tab_size=params.options.tab_size,
+            insert_spaces=params.options.insert_spaces,
+        )
+        if formatted == original:
+            return []
+        return [types.TextEdit(range=_full_range(original), new_text=formatted)]
+
     return server
 
 
@@ -140,3 +156,13 @@ def _utf16_to_char(line: str, units: int) -> int:
             return index
         n += 2 if ord(ch) > 0xFFFF else 1
     return len(line)
+
+
+def _full_range(text: str) -> types.Range:
+    lines = text.split("\n")
+    last_line = len(lines) - 1
+    last_char = len(lines[-1]) if lines else 0
+    return types.Range(
+        start=types.Position(line=0, character=0),
+        end=types.Position(line=last_line, character=last_char),
+    )

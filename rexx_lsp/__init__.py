@@ -17,7 +17,9 @@ Phase 1 features:
                        ::CONSTANT outline and labels;
 * go-to-definition   — labels, ::ROUTINE, ::METHOD and ::ATTRIBUTE
                        names (single file: all locations live in the
-                       document itself).
+                       document itself);
+* document formatting — conservative indentation of common
+                        Rexx/ooRexx structural forms.
 """
 
 __version__ = "0.1.0"
