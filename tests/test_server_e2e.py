@@ -222,8 +222,8 @@ def test_full_session(server, tmp_path):
     })
     assert edits
     formatted = edits[0]["newText"]
-    assert "  say 'x'" in formatted
-    assert "    say i" in formatted
+    assert "  SAY 'x'" in formatted
+    assert "    SAY i" in formatted
 
     # -- shutdown / exit -------------------------------------------------
     result = server.request("shutdown", {})

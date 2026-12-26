@@ -14,10 +14,15 @@ import re
 
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DIRECTIVE_RE = re.compile(r"::[A-Za-z_][A-Za-z0-9_]*")
+_THEN_DO_RE = re.compile(r"\bTHEN\s+DO\b", re.IGNORECASE)
 
 _DEDENTERS = {"END", "ELSE", "WHEN", "OTHERWISE"}
 _OPENERS = {"DO", "SELECT", "LOOP"}
 _DIRECTIVE_BODY_START = {"::METHOD", "::ROUTINE"}
+_STYLE_LEADERS = {
+    "IF", "THEN", "ELSE", "WHEN", "OTHERWISE", "DO", "END", "SELECT",
+    "LOOP", "CALL", "SAY", "RETURN", "EXIT", "SIGNAL", "PARSE", "USE",
+}
 
 
 def format_text(
@@ -49,6 +54,8 @@ def format_text(
         if is_directive:
             in_directive_body = False
 
+        stripped = _normalize_leading_token(stripped, token)
+
         effective_depth = block_depth
         if token in _DEDENTERS:
             effective_depth = max(0, effective_depth - 1)
@@ -59,6 +66,8 @@ def format_text(
         if token in _DEDENTERS:
             block_depth = max(0, block_depth - 1)
         if token in _OPENERS:
+            block_depth += 1
+        if token == "IF" and _THEN_DO_RE.search(stripped):
             block_depth += 1
         if token in {"ELSE", "WHEN", "OTHERWISE"} and _contains_do(stripped):
             block_depth += 1
@@ -80,3 +89,13 @@ def _leading_token(line: str) -> str:
 def _contains_do(line: str) -> bool:
     parts = line.upper().split()
     return "DO" in parts[1:] if parts else False
+
+
+def _normalize_leading_token(line: str, token: str) -> str:
+    if not token:
+        return line
+    if token.startswith("::"):
+        return _DIRECTIVE_RE.sub(token, line, count=1)
+    if token in _STYLE_LEADERS:
+        return _WORD_RE.sub(token, line, count=1)
+    return line

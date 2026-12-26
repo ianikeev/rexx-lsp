@@ -15,11 +15,11 @@ def test_format_do_end_block_in_routine():
         "end\n"
     )
     expected = (
-        "::routine foo\n"
-        "  say 'x'\n"
-        "  do i = 1 to 2\n"
-        "    say i\n"
-        "  end\n"
+        "::ROUTINE foo\n"
+        "  SAY 'x'\n"
+        "  DO i = 1 to 2\n"
+        "    SAY i\n"
+        "  END\n"
     )
     assert format_text(source) == expected
 
@@ -32,9 +32,41 @@ def test_format_resets_body_indent_on_next_directive():
         "say 2\n"
     )
     expected = (
-        "::routine foo\n"
-        "  say 1\n"
-        "::routine bar\n"
-        "  say 2\n"
+        "::ROUTINE foo\n"
+        "  SAY 1\n"
+        "::ROUTINE bar\n"
+        "  SAY 2\n"
+    )
+    assert format_text(source) == expected
+
+
+def test_format_if_then_do_indentation():
+    source = (
+        "::routine demo\n"
+        "if a = 1 then do\n"
+        "say a\n"
+        "end\n"
+    )
+    expected = (
+        "::ROUTINE demo\n"
+        "  IF a = 1 then do\n"
+        "    SAY a\n"
+        "  END\n"
+    )
+    assert format_text(source) == expected
+
+
+def test_format_uppercases_leading_keywords_and_directives():
+    source = (
+        "::method run\n"
+        "say 'x'\n"
+        "call helper\n"
+        "return 0\n"
+    )
+    expected = (
+        "::METHOD run\n"
+        "  SAY 'x'\n"
+        "  CALL helper\n"
+        "  RETURN 0\n"
     )
     assert format_text(source) == expected
