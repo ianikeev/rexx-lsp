@@ -3,7 +3,7 @@
 
 Speaks the same wire protocol Eglot speaks (Content-Length framing on
 stdio), exercising initialize -> didOpen -> documentSymbol ->
-definition -> formatting -> shutdown -> exit.
+definition -> completion -> hover -> formatting -> shutdown -> exit.
 
 The client runs a background pump thread that demultiplexes the
 stream: responses are matched to requests by id, stray server->client
@@ -159,6 +159,8 @@ def test_full_session(server, tmp_path):
     caps = result["capabilities"]
     assert caps.get("documentSymbolProvider")
     assert caps.get("definitionProvider")
+    assert "completionProvider" in caps
+    assert caps.get("hoverProvider")
     assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
 
@@ -199,6 +201,39 @@ def test_full_session(server, tmp_path):
     locations = result if isinstance(result, list) else [result]
     assert locations, "definition must resolve to ::routine FOO"
     assert all(loc["uri"] == uri for loc in locations)
+
+    # -- completion -----------------------------------------------------
+    comp_uri = (tmp_path / "comp.rex").as_uri()
+    comp_text = "::me\nsa\n"
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": comp_uri, "languageId": "rexx", "version": 1,
+            "text": comp_text,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", comp_uri)
+    result = server.request("textDocument/completion", {
+        "textDocument": {"uri": comp_uri},
+        "position": {"line": 0, "character": 4},
+    })
+    labels = {item["label"] for item in result.get("items", [])}
+    assert "::METHOD" in labels
+
+    result = server.request("textDocument/completion", {
+        "textDocument": {"uri": comp_uri},
+        "position": {"line": 1, "character": 2},
+    })
+    labels = {item["label"] for item in result.get("items", [])}
+    assert "SAY" in labels
+
+    # -- hover ----------------------------------------------------------
+    result = server.request("textDocument/hover", {
+        "textDocument": {"uri": uri},
+        "position": {"line": line_no,
+                     "character": lines[line_no].index("call") + 1},
+    })
+    assert result
+    assert "CALL" in result["contents"]["value"]
 
     # -- formatting -----------------------------------------------------
     messy_uri = (tmp_path / "messy.rex").as_uri()

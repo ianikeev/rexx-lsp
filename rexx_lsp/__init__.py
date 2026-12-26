@@ -18,6 +18,10 @@ Phase 1 features:
 * go-to-definition   — labels, ::ROUTINE, ::METHOD and ::ATTRIBUTE
                        names (single file: all locations live in the
                        document itself);
+* completion         — ooRexx-first directives/options, core keywords
+                       and built-in functions;
+* hover              — short docs for ooRexx directives, keywords and
+                       common built-ins;
 * document formatting — conservative indentation of common
                         Rexx/ooRexx structural forms.
 """

@@ -17,7 +17,7 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from tree_sitter import Language, Parser, Tree
 
-from rexx_lsp import analysis, formatting, regina
+from rexx_lsp import analysis, completion, formatting, hover, regina
 from rexx_lsp.grammar import load_language
 
 logger = logging.getLogger(__name__)
@@ -116,6 +116,22 @@ def create_server(
         point = _point_from_position(st.text, ls, params.position)
         word = analysis.word_at(st.text, point)
         return analysis.definitions_at(st.tree, st.text, word, uri)
+
+    @server.feature(types.TEXT_DOCUMENT_COMPLETION)
+    def complete(ls: LanguageServer, params: types.CompletionParams):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        items = completion.completions_for(st.text, point)
+        return types.CompletionList(is_incomplete=False, items=items)
+
+    @server.feature(types.TEXT_DOCUMENT_HOVER)
+    def hover_info(ls: LanguageServer, params: types.HoverParams):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        word = analysis.word_at(st.text, point)
+        return hover.hover_for_word(word)
 
     @server.feature(types.TEXT_DOCUMENT_FORMATTING)
     def format_document(
