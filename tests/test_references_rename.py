@@ -36,3 +36,15 @@ def test_rename_rejects_unknown_or_invalid(parse):
     tree = parse(CLIENT_TEXT)
     assert rename_edits_at(tree, CLIENT_TEXT, "nosuch", "x") == []
     assert rename_edits_at(tree, CLIENT_TEXT, "foo", "bad name") == []
+
+
+def test_rename_ignores_strings_and_comments(parse):
+    text = (
+        "::routine foo\n"
+        "  say 'foo in string'\n"
+        "  -- foo in comment\n"
+        "  call foo\n"
+    )
+    tree = parse(text)
+    edits = rename_edits_at(tree, text, "foo", "bar")
+    assert len(edits) == 2  # definition + call only

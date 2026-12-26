@@ -40,3 +40,11 @@ def test_diagnostics_sorted(parse):
     diags = collect_diagnostics(tree, text)
     keys = [(d.range.start.line, d.range.start.character) for d in diags]
     assert keys == sorted(keys)
+
+
+def test_select_without_otherwise_warns(parse):
+    text = "select\n  when x = 1 then say 'x'\nend\n"
+    tree = parse(text)
+    diags = collect_diagnostics(tree, text)
+    assert any("without OTHERWISE" in d.message for d in diags)
+    assert any(d.severity.value == 2 for d in diags)  # warning

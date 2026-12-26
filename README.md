@@ -5,6 +5,7 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 ## Features
 
 - Diagnostics from tree-sitter `ERROR`/`MISSING` nodes
+- Structural warnings (e.g. `SELECT` without `OTHERWISE`)
 - `textDocument/documentSymbol` for `::CLASS`, `::METHOD`, `::ROUTINE`, `::ATTRIBUTE`, `::CONSTANT`, labels
 - `textDocument/definition` (case-insensitive, single-file)
 - `textDocument/completion` (ooRexx-first directives/options + keywords + built-ins)

@@ -124,6 +124,7 @@ def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
             visit(child)
 
     visit(tree.root_node)
+    diags.extend(_collect_structure_warnings(tree, text))
     diags.sort(key=lambda d: (d.range.start.line, d.range.start.character))
     return diags
 
@@ -329,7 +330,7 @@ def references_at(
         return []
     def_ranges = [loc.range for loc in defs]
     out: list[types.Location] = []
-    for rng in _symbol_occurrence_ranges(text, word):
+    for rng in _identifier_occurrence_ranges(tree, text, word):
         if include_declaration or not _inside_any(rng, def_ranges):
             out.append(types.Location(uri=uri, range=rng))
     return out
@@ -350,33 +351,28 @@ def rename_edits_at(
         return []
     return [
         types.TextEdit(range=rng, new_text=new_name)
-        for rng in _symbol_occurrence_ranges(text, word)
+        for rng in _identifier_occurrence_ranges(tree, text, word)
     ]
 
 
-def _symbol_occurrence_ranges(text: str, symbol: str) -> list[types.Range]:
+def _identifier_occurrence_ranges(
+    tree: Tree,
+    text: str,
+    symbol: str,
+) -> list[types.Range]:
     target = symbol.lower()
+    lines = _Lines(text)
     out: list[types.Range] = []
-    for row, line in enumerate(text.split("\n")):
-        lower = line.lower()
-        start = 0
-        while True:
-            idx = lower.find(target, start)
-            if idx < 0:
-                break
-            end = idx + len(symbol)
-            left_ok = idx == 0 or not _is_word(line[idx - 1])
-            right_ok = end >= len(line) or not _is_word(line[end])
-            if left_ok and right_ok:
-                out.append(types.Range(
-                    start=types.Position(
-                        line=row, character=_char_col_to_utf16(line, idx),
-                    ),
-                    end=types.Position(
-                        line=row, character=_char_col_to_utf16(line, end),
-                    ),
-                ))
-            start = idx + 1
+    for node in _walk(tree.root_node):
+        if node.type != "identifier":
+            continue
+        value = text[node.start_byte:node.end_byte]
+        if value.lower() != target:
+            continue
+        out.append(lines.range(
+            (node.start_point.row, node.start_point.column),
+            (node.end_point.row, node.end_point.column),
+        ))
     return out
 
 
@@ -404,3 +400,30 @@ def _is_valid_symbol(name: str) -> bool:
     if not re.match(r"^[A-Za-z_.!?*][A-Za-z0-9_.!?*]*$", name):
         return False
     return True
+
+
+def _walk(node: Node):
+    yield node
+    for child in node.children:
+        yield from _walk(child)
+
+
+def _collect_structure_warnings(tree: Tree, text: str) -> list[types.Diagnostic]:
+    lines = _Lines(text)
+    warnings: list[types.Diagnostic] = []
+    for node in _walk(tree.root_node):
+        if node.type != "select_statement":
+            continue
+        has_otherwise = any(ch.type == "otherwise_clause" for ch in node.children)
+        if has_otherwise:
+            continue
+        warnings.append(types.Diagnostic(
+            range=lines.range(
+                (node.start_point.row, node.start_point.column),
+                (node.end_point.row, node.end_point.column),
+            ),
+            message="SELECT without OTHERWISE clause",
+            severity=types.DiagnosticSeverity.Warning,
+            source="rexx-lsp",
+        ))
+    return warnings
