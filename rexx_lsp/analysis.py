@@ -10,6 +10,7 @@ LSP round trip.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from lsprotocol import types
@@ -45,6 +46,11 @@ def _byte_col_to_utf16(line: str, byte_col: int) -> int:
     """Convert a tree-sitter byte column into an LSP utf-16 character."""
     raw = line.encode("utf-8")[:byte_col]
     chars = raw.decode("utf-8", errors="replace")
+    return len(chars.encode("utf-16-le")) // 2
+
+
+def _char_col_to_utf16(line: str, char_col: int) -> int:
+    chars = line[:char_col]
     return len(chars.encode("utf-16-le")) // 2
 
 
@@ -306,3 +312,95 @@ def word_at(text: str, point: tuple[int, int]) -> str:
 
 def _is_word(ch: str) -> bool:
     return ch.isalnum() or ch in "_.!?*"
+
+
+def references_at(
+    tree: Tree,
+    text: str,
+    word: str,
+    uri: str,
+    include_declaration: bool = True,
+) -> list[types.Location]:
+    """Find same-file references for a definable symbol."""
+    if not word:
+        return []
+    defs = definitions_at(tree, text, word, uri)
+    if not defs:
+        return []
+    def_ranges = [loc.range for loc in defs]
+    out: list[types.Location] = []
+    for rng in _symbol_occurrence_ranges(text, word):
+        if include_declaration or not _inside_any(rng, def_ranges):
+            out.append(types.Location(uri=uri, range=rng))
+    return out
+
+
+def rename_edits_at(
+    tree: Tree,
+    text: str,
+    word: str,
+    new_name: str,
+) -> list[types.TextEdit]:
+    """Build same-file rename edits for a definable symbol."""
+    if not word or not _is_valid_symbol(new_name):
+        return []
+    if word.lower() == new_name.lower():
+        return []
+    if not collect_definitions(tree, text).get(word.lower()):
+        return []
+    return [
+        types.TextEdit(range=rng, new_text=new_name)
+        for rng in _symbol_occurrence_ranges(text, word)
+    ]
+
+
+def _symbol_occurrence_ranges(text: str, symbol: str) -> list[types.Range]:
+    target = symbol.lower()
+    out: list[types.Range] = []
+    for row, line in enumerate(text.split("\n")):
+        lower = line.lower()
+        start = 0
+        while True:
+            idx = lower.find(target, start)
+            if idx < 0:
+                break
+            end = idx + len(symbol)
+            left_ok = idx == 0 or not _is_word(line[idx - 1])
+            right_ok = end >= len(line) or not _is_word(line[end])
+            if left_ok and right_ok:
+                out.append(types.Range(
+                    start=types.Position(
+                        line=row, character=_char_col_to_utf16(line, idx),
+                    ),
+                    end=types.Position(
+                        line=row, character=_char_col_to_utf16(line, end),
+                    ),
+                ))
+            start = idx + 1
+    return out
+
+
+def _range_key(rng: types.Range) -> tuple[int, int, int, int]:
+    return (
+        rng.start.line, rng.start.character,
+        rng.end.line, rng.end.character,
+    )
+
+
+def _inside_any(rng: types.Range, containers: list[types.Range]) -> bool:
+    for c in containers:
+        if _position_leq(c.start, rng.start) and _position_leq(rng.end, c.end):
+            return True
+    return False
+
+
+def _position_leq(a: types.Position, b: types.Position) -> bool:
+    return (a.line, a.character) <= (b.line, b.character)
+
+
+def _is_valid_symbol(name: str) -> bool:
+    if not name:
+        return False
+    if not re.match(r"^[A-Za-z_.!?*][A-Za-z0-9_.!?*]*$", name):
+        return False
+    return True

@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""References and rename tests."""
+
+from __future__ import annotations
+
+from rexx_lsp.analysis import references_at, rename_edits_at
+
+from conftest import CLIENT_TEXT
+
+
+def test_references_include_definition(parse):
+    tree = parse(CLIENT_TEXT)
+    refs = references_at(
+        tree, CLIENT_TEXT, "foo", "file:///a.rex", include_declaration=True
+    )
+    assert len(refs) >= 2
+
+
+def test_references_exclude_definition(parse):
+    tree = parse(CLIENT_TEXT)
+    refs = references_at(
+        tree, CLIENT_TEXT, "foo", "file:///a.rex", include_declaration=False
+    )
+    assert len(refs) >= 1
+    assert all(r.range.start.line != 11 for r in refs)
+
+
+def test_rename_same_file_symbol(parse):
+    tree = parse(CLIENT_TEXT)
+    edits = rename_edits_at(tree, CLIENT_TEXT, "foo", "bar")
+    assert edits
+    assert all(e.new_text == "bar" for e in edits)
+
+
+def test_rename_rejects_unknown_or_invalid(parse):
+    tree = parse(CLIENT_TEXT)
+    assert rename_edits_at(tree, CLIENT_TEXT, "nosuch", "x") == []
+    assert rename_edits_at(tree, CLIENT_TEXT, "foo", "bad name") == []

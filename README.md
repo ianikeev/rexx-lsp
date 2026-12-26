@@ -9,6 +9,8 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 - `textDocument/definition` (case-insensitive, single-file)
 - `textDocument/completion` (ooRexx-first directives/options + keywords + built-ins)
 - `textDocument/hover` (docs for directives/keywords/common built-ins)
+- `textDocument/references` (same-file symbol references)
+- `textDocument/rename` (safe same-file rename for known symbols)
 - `textDocument/formatting` (conservative indentation formatter)
 - Optional `--regina-check` pass on save for classic Rexx
 

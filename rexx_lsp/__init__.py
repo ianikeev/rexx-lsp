@@ -22,6 +22,8 @@ Phase 1 features:
                        and built-in functions;
 * hover              — short docs for ooRexx directives, keywords and
                        common built-ins;
+* references/rename  — same-file symbol references and safe rename for
+                       known directives/labels;
 * document formatting — conservative indentation of common
                         Rexx/ooRexx structural forms.
 """

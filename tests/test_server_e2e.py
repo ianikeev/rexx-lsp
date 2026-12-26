@@ -3,7 +3,8 @@
 
 Speaks the same wire protocol Eglot speaks (Content-Length framing on
 stdio), exercising initialize -> didOpen -> documentSymbol ->
-definition -> completion -> hover -> formatting -> shutdown -> exit.
+definition -> completion -> hover -> references -> rename ->
+formatting -> shutdown -> exit.
 
 The client runs a background pump thread that demultiplexes the
 stream: responses are matched to requests by id, stray server->client
@@ -161,6 +162,8 @@ def test_full_session(server, tmp_path):
     assert caps.get("definitionProvider")
     assert "completionProvider" in caps
     assert caps.get("hoverProvider")
+    assert caps.get("referencesProvider")
+    assert caps.get("renameProvider")
     assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
 
@@ -234,6 +237,26 @@ def test_full_session(server, tmp_path):
     })
     assert result
     assert "CALL" in result["contents"]["value"]
+
+    # -- references -----------------------------------------------------
+    result = server.request("textDocument/references", {
+        "textDocument": {"uri": uri},
+        "position": {"line": line_no, "character": lines[line_no].index("foo")},
+        "context": {"includeDeclaration": True},
+    })
+    assert result
+    assert len(result) >= 2
+
+    # -- rename ---------------------------------------------------------
+    result = server.request("textDocument/rename", {
+        "textDocument": {"uri": uri},
+        "position": {"line": line_no, "character": lines[line_no].index("foo")},
+        "newName": "BAR",
+    })
+    assert result
+    edits = (result.get("changes") or {}).get(uri, [])
+    assert len(edits) >= 2
+    assert all(edit["newText"] == "BAR" for edit in edits)
 
     # -- formatting -----------------------------------------------------
     messy_uri = (tmp_path / "messy.rex").as_uri()

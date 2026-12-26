@@ -133,6 +133,36 @@ def create_server(
         word = analysis.word_at(st.text, point)
         return hover.hover_for_word(word)
 
+    @server.feature(types.TEXT_DOCUMENT_REFERENCES)
+    def references(ls: LanguageServer, params: types.ReferenceParams):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        word = analysis.word_at(st.text, point)
+        return analysis.references_at(
+            st.tree,
+            st.text,
+            word,
+            uri,
+            include_declaration=params.context.include_declaration,
+        )
+
+    @server.feature(types.TEXT_DOCUMENT_RENAME)
+    def rename(ls: LanguageServer, params: types.RenameParams):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        word = analysis.word_at(st.text, point)
+        edits = analysis.rename_edits_at(
+            st.tree,
+            st.text,
+            word,
+            params.new_name,
+        )
+        if not edits:
+            return None
+        return types.WorkspaceEdit(changes={uri: edits})
+
     @server.feature(types.TEXT_DOCUMENT_FORMATTING)
     def format_document(
         ls: LanguageServer,
