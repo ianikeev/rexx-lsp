@@ -245,23 +245,84 @@ class Definition:
     name: str
     node: Node
     kind_label: str
+    owner_class: str | None = None
 
 
 def collect_definitions(tree: Tree, text: str) -> dict[str, list[Definition]]:
-    """Map lowercase name -> definition sites (Rexx is case-insensitive)."""
+    """Map lowercase name -> definition sites."""
     table: dict[str, list[Definition]] = {}
+    current_class: str | None = None
+
     for node in tree.root_node.named_children:
+        if node.type == "class_directive":
+            current_class = _directive_name(node, text)
+
         if node.type not in DEFINABLE:
             continue
+
         name = _directive_name(node, text)
         if not name:
             continue
+
         label = SYMBOL_KINDS[node.type][1]
-        table.setdefault(name.lower(), []).append(
-            Definition(name=name, node=node, kind_label=label)
+        owner = (
+            current_class
+            if node.type in (
+                "method_directive",
+                "attribute_directive",
+                "constant_directive",
+            )
+            else None
         )
+
+        table.setdefault(name.lower(), []).append(
+            Definition(
+                name=name,
+                node=node,
+                kind_label=label,
+                owner_class=owner,
+            )
+        )
+
     return table
 
+
+def _definition_locations(
+    tree: Tree,
+    text: str,
+    name: str,
+    uri: str,
+    owner_class: str | None = None,
+    kinds: set[str] | tuple[str, ...] | None = None,
+) -> list[types.Location]:
+    """Find definition locations, optionally restricted to node types."""
+    if not name:
+        return []
+
+    lines = _Lines(text)
+    found: list[types.Location] = []
+
+    for definition in collect_definitions(tree, text).get(name.lower(), []):
+        if kinds is not None and definition.node.type not in kinds:
+            continue
+
+        if owner_class is not None:
+            if (definition.owner_class or "").lower() != owner_class.lower():
+                continue
+
+        name_node = definition.node.child_by_field_name("name")
+        if name_node is None:
+            continue
+
+        found.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                (name_node.start_point.row, name_node.start_point.column),
+                (name_node.end_point.row, name_node.end_point.column),
+            ),
+        ))
+
+    return found
 
 def definitions_at(
     tree: Tree,
@@ -269,22 +330,84 @@ def definitions_at(
     word: str,
     uri: str,
 ) -> list[types.Location]:
-    """Resolve a word under the cursor to definition locations."""
-    if not word:
-        return []
-    lines = _Lines(text)
-    found: list[types.Location] = []
-    for definition in collect_definitions(tree, text).get(word.lower(), []):
-        node = definition.node
-        found.append(types.Location(
-            uri=uri,
-            range=lines.range(
-                (node.start_point.row, node.start_point.column),
-                (node.end_point.row, node.end_point.column),
-            ),
-        ))
-    return found
+    """Resolve a word to same-file definition locations."""
+    return _definition_locations(tree, text, word, uri)
 
+
+def definition_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+    uri: str,
+) -> list[Location]:
+    """Resolve the definition at a cursor position."""
+    lines = text.split("\n")
+    row, col = point
+
+    if row < 0 or row >= len(lines):
+        return []
+
+    line = lines[row]
+    if col < 0 or col >= len(line):
+        return []
+
+    byte_col = len(line[:col].encode("utf-8"))
+    byte_end = byte_col + len(line[col].encode("utf-8"))
+
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col),
+        (row, byte_end),
+    )
+
+    while node is not None and node.type != "identifier":
+        node = node.parent
+
+    if node is None:
+        return []
+
+    name = _node_text(node, text)
+
+    # Class reference: .BuildConfig
+    if name.startswith("."):
+        return _definition_locations(
+            tree,
+            text,
+            name[1:],
+            uri,
+            kinds={"class_directive"},
+        )
+
+    # Method selector: config~isValid()
+    if node.parent is not None and node.parent.type == "message_part":
+        if name.lower() == "new":
+            return []
+
+        message = node.parent.parent
+        if message is None or message.type != "message_assignment":
+            return []
+
+        receiver = message.named_children[0]
+        if receiver.type != "identifier":
+            return []
+
+        owner_class = _variable_classes(
+            tree, text
+        ).get(_node_text(receiver, text).lower())
+
+        if owner_class is None:
+            return []
+
+        return _definition_locations(
+            tree,
+            text,
+            name,
+            uri,
+            kinds={"method_directive"},
+            owner_class=owner_class,
+        )
+
+    # Other identifiers: retain generic lookup.
+    return definitions_at(tree, text, name, uri)
 
 def word_at(text: str, point: tuple[int, int]) -> str:
     """Rexx identifier under a (row, char-col) point.
@@ -427,3 +550,60 @@ def _collect_structure_warnings(tree: Tree, text: str) -> list[types.Diagnostic]
             source="rexx-lsp",
         ))
     return warnings
+
+def _constructor_class(node: Node, text: str) -> str | None:
+    """Return the class name for a direct .Class~new() expression."""
+    if node.type == "expr":
+        children = node.named_children
+        if len(children) != 1:
+            return None
+        node = children[0]
+
+    if node.type != "postfix_expr":
+        return None
+
+    children = node.named_children
+    if len(children) < 2:
+        return None
+
+    class_node, message_node = children[:2]
+
+    if class_node.type != "identifier":
+        return None
+
+    class_name = text.encode()[class_node.start_byte:class_node.end_byte].decode()
+    if not class_name.startswith("."):
+        return None
+
+    if message_node.type != "message_part":
+        return None
+
+    selector = message_node.named_children
+    if not selector or _node_text(selector[0], text).lower() != "new":
+        return None
+
+    return class_name[1:]
+
+
+def _variable_classes(tree: Tree, text: str) -> dict[str, str]:
+    """Infer variable classes from direct constructor assignments."""
+    classes: dict[str, str] = {}
+
+    for node in tree.root_node.named_children:
+        if node.type != "assignment":
+            continue
+
+        name_node = node.child_by_field_name("name")
+        value_node = node.child_by_field_name("value")
+        if name_node is None or value_node is None:
+            continue
+
+        name = _node_text(name_node, text).lower()
+        class_name = _constructor_class(value_node, text)
+
+        if class_name is None:
+            classes.pop(name, None)
+        else:
+            classes[name] = class_name
+
+    return classes

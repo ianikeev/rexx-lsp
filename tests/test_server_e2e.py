@@ -290,6 +290,62 @@ def test_full_session(server, tmp_path):
     assert server.proc.wait(timeout=10) == 0
 
 
+def test_oo_rexx_definition_requests(server, tmp_path):
+    uri = _uri(tmp_path)
+    source = """\
+::CLASS BuildConfig
+::METHOD isValid
+    return 1
+
+config = .BuildConfig~new()
+config~isValid()
+"""
+
+    # Initialize the LSP session.
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": None,
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    # Open the ooRexx document.
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", uri)
+
+    lines = source.splitlines()
+
+    def definition(line_no, token):
+        return server.request("textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": {
+                "line": line_no,
+                "character": lines[line_no].index(token) + 2,
+            },
+        })
+
+    # .BuildConfig -> ::CLASS BuildConfig
+    result = definition(4, "BuildConfig")
+    assert result, "expected a definition for BuildConfig"
+    assert result[0]["range"]["start"] == {"line": 0, "character": 8}
+
+    # config~isValid() -> ::METHOD isValid
+    result = definition(5, "isValid")
+    assert result, "expected a definition for isValid"
+    assert result[0]["range"]["start"] == {"line": 1, "character": 9}
+
+    # ~new has no source declaration.
+    result = definition(4, "new")
+    assert result == []
+
+
 def test_diagnostics_after_erroring_edit(server, tmp_path):
     """didOpen of a broken file must surface tree-sitter diagnostics."""
     uri = (tmp_path / "broken.rex").as_uri()
