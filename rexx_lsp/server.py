@@ -114,8 +114,7 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        word = analysis.word_at(st.text, point)
-        return analysis.definitions_at(st.tree, st.text, word, uri)
+        return analysis.definition_at(st.tree, st.text, point, uri)
 
     @server.feature(types.TEXT_DOCUMENT_COMPLETION)
     def complete(ls: LanguageServer, params: types.CompletionParams):

@@ -262,6 +262,37 @@ def collect_definitions(tree: Tree, text: str) -> dict[str, list[Definition]]:
         )
     return table
 
+def _definition_locations(
+    tree: Tree,
+    text: str,
+    name: str,
+    uri: str,
+    kinds: tuple[str, ...] | None = None,
+) -> list[types.Location]:
+    """Find definition locations, optionally restricted to node types."""
+    if not name:
+        return []
+
+    lines = _Lines(text)
+    found: list[types.Location] = []
+
+    for definition in collect_definitions(tree, text).get(name.lower(), []):
+        if kinds is not None and definition.node.type not in kinds:
+            continue
+
+        name_node = definition.node.child_by_field_name("name")
+        if name_node is None:
+            continue
+
+        found.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                (name_node.start_point.row, name_node.start_point.column),
+                (name_node.end_point.row, name_node.end_point.column),
+            ),
+        ))
+
+    return found
 
 def definitions_at(
     tree: Tree,
@@ -269,21 +300,60 @@ def definitions_at(
     word: str,
     uri: str,
 ) -> list[types.Location]:
-    """Resolve a word under the cursor to definition locations."""
-    if not word:
+    """Resolve a word to same-file definition locations."""
+    return _definition_locations(tree, text, word, uri)
+
+
+def definition_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+    uri: str,
+) -> list[types.Location]:
+    """Resolve the syntax element under a (row, character-col) cursor."""
+    lines = text.split("\n")
+    row, col = point
+
+    if row < 0 or row >= len(lines):
         return []
-    lines = _Lines(text)
-    found: list[types.Location] = []
-    for definition in collect_definitions(tree, text).get(word.lower(), []):
-        node = definition.node
-        found.append(types.Location(
-            uri=uri,
-            range=lines.range(
-                (node.start_point.row, node.start_point.column),
-                (node.end_point.row, node.end_point.column),
-            ),
-        ))
-    return found
+
+    line = lines[row]
+    if col < 0 or col >= len(line):
+        return []
+
+    # Tree-sitter columns are UTF-8 byte offsets, not Python character
+    # offsets. Select the complete character under the cursor.
+    byte_col = len(line[:col].encode("utf-8"))
+    byte_end = byte_col + len(line[col].encode("utf-8"))
+
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col),
+        (row, byte_end),
+    )
+
+    if node is None:
+        return []
+
+    # A class reference such as .BuildConfig is represented by an
+    # identifier whose text includes the leading dot.
+    if node.type == "identifier":
+        value = _node_text(node, text)
+
+        if value.startswith("."):
+            return _definition_locations(
+                tree, text, value[1:], uri, ("class_directive",)
+            )
+
+        # A message selector is the identifier inside message_part.
+        parent = node.parent
+        if parent is not None and parent.type == "message_part":
+            return _definition_locations(
+                tree, text, value, uri, ("method_directive",)
+            )
+
+    # Preserve the existing behavior for other identifiers.
+    word = word_at(text, point)
+    return definitions_at(tree, text, word, uri)
 
 
 def word_at(text: str, point: tuple[int, int]) -> str:
