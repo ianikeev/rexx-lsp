@@ -293,8 +293,8 @@ def test_full_session(server, tmp_path):
     })
     assert edits
     formatted = edits[0]["newText"]
-    assert "  SAY 'x'" in formatted
-    assert "    SAY i" in formatted
+    assert "  Say 'x'" in formatted
+    assert "    Say i" in formatted
 
     # -- shutdown / exit -------------------------------------------------
     result = server.request("shutdown", {})
@@ -302,11 +302,43 @@ def test_full_session(server, tmp_path):
     server.notify("exit", {})
     assert server.proc.wait(timeout=10) == 0
 
-def test_formatting_uses_workspace_keyword_case(tmp_path):
+
+@pytest.mark.parametrize(
+    ("keyword_case", "expected"),
+    [
+        (
+            "uppercase",
+            "::ROUTINE foo\n"
+            "  SAY 'x'\n"
+            "  DO i = 1 TO 2\n"
+            "    SAY i\n"
+            "  END\n",
+        ),
+        (
+            "lowercase",
+            "::routine foo\n"
+            "  say 'x'\n"
+            "  do i = 1 to 2\n"
+            "    say i\n"
+            "  end\n",
+        ),
+        (
+            "capitalized",
+            "::Routine foo\n"
+            "  Say 'x'\n"
+            "  Do i = 1 To 2\n"
+            "    Say i\n"
+            "  End\n",
+        ),
+    ],
+)
+def test_formatting_uses_workspace_keyword_case(
+    tmp_path, keyword_case, expected
+):
     server = LspProcess()
     try:
         server.configuration["rexx-lsp"] = {
-            "keywordCase": "lowercase",
+            "keywordCase": keyword_case,
         }
 
         server.request("initialize", {
@@ -320,7 +352,7 @@ def test_formatting_uses_workspace_keyword_case(tmp_path):
         })
         server.notify("initialized", {})
 
-        uri = (tmp_path / "lowercase.rex").as_uri()
+        uri = (tmp_path / f"{keyword_case}.rex").as_uri()
         source = (
             "::routine foo\n"
             "say 'x'\n"
@@ -345,12 +377,7 @@ def test_formatting_uses_workspace_keyword_case(tmp_path):
         })
 
         assert edits
-        formatted = edits[0]["newText"]
-        assert "::routine foo" in formatted
-        assert "  say 'x'" in formatted
-        assert "  do i = 1 to 2" in formatted
-        assert "    say i" in formatted
-        assert "  end" in formatted
+        assert edits[0]["newText"] == expected
 
         result = server.request("shutdown", {})
         assert result is None

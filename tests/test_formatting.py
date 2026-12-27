@@ -17,11 +17,11 @@ def test_format_do_end_block_in_routine():
         "end\n"
     )
     expected = (
-        "::ROUTINE foo\n"
-        "  SAY 'x'\n"
-        "  DO i = 1 TO 2\n"
-        "    SAY i\n"
-        "  END\n"
+        "::Routine foo\n"
+        "  Say 'x'\n"
+        "  Do i = 1 To 2\n"
+        "    Say i\n"
+        "  End\n"
     )
     assert format_text(source) == expected
 
@@ -34,10 +34,10 @@ def test_format_resets_body_indent_on_next_directive():
         "say 2\n"
     )
     expected = (
-        "::ROUTINE foo\n"
-        "  SAY 1\n"
-        "::ROUTINE bar\n"
-        "  SAY 2\n"
+        "::Routine foo\n"
+        "  Say 1\n"
+        "::Routine bar\n"
+        "  Say 2\n"
     )
     assert format_text(source) == expected
 
@@ -50,15 +50,15 @@ def test_format_if_then_do_indentation():
         "end\n"
     )
     expected = (
-        "::ROUTINE demo\n"
-        "  IF a = 1 THEN DO\n"
-        "    SAY a\n"
-        "  END\n"
+        "::Routine demo\n"
+        "  If a = 1 Then Do\n"
+        "    Say a\n"
+        "  End\n"
     )
     assert format_text(source) == expected
 
 
-def test_format_uppercases_grammar_keywords_and_directives():
+def test_format_capitalizes_grammar_keywords_and_directives():
     source = (
         "::method run\n"
         "say 'x'\n"
@@ -66,10 +66,10 @@ def test_format_uppercases_grammar_keywords_and_directives():
         "return 0\n"
     )
     expected = (
-        "::METHOD run\n"
-        "  SAY 'x'\n"
-        "  CALL helper\n"
-        "  RETURN 0\n"
+        "::Method run\n"
+        "  Say 'x'\n"
+        "  Call helper\n"
+        "  Return 0\n"
     )
     assert format_text(source) == expected
 
@@ -96,9 +96,9 @@ def test_format_uppercases_grammar_keywords_and_directives():
             ),
         ),
         (
-            "preserve",
+            "capitalized",
             (
-                "::routine MyRoutine\n"
+                "::Routine MyRoutine\n"
                 "  Say MyVar 'SaY DO' /* SaY DO */\n"
                 "  Do i = 1 To 2\n"
                 "  End\n"
@@ -115,3 +115,19 @@ def test_format_keyword_case_preserves_non_keywords(keyword_case, expected):
     )
 
     assert format_text(source, keyword_case=keyword_case) == expected
+
+
+def test_format_is_idempotent():
+    source = (
+        "::routine foo\n"
+        "say 'x'\n"
+        "if a = 1 then do\n"
+        "say a\n"
+        "end\n"
+        "::method bar\n"
+        "return 0\n"
+    )
+
+    formatted = format_text(source)
+
+    assert format_text(formatted) == formatted

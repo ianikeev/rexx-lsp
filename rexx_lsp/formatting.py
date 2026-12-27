@@ -32,9 +32,6 @@ def _apply_keyword_case(
     tree: Tree,
     keyword_case: str,
 ) -> str:
-    if keyword_case == "preserve":
-        return text
-
     source = text.encode("utf-8")
     replacements: list[tuple[int, int, bytes]] = []
     stack = [tree.root_node]
@@ -47,11 +44,18 @@ def _apply_keyword_case(
             and _KEYWORD_NODE_RE.fullmatch(node.type)
         ):
             original = source[node.start_byte:node.end_byte]
-            replacement = (
-                original.upper()
-                if keyword_case == "uppercase"
-                else original.lower()
-            )
+
+            if keyword_case == "uppercase":
+                replacement = original.upper()
+            elif keyword_case == "lowercase":
+                replacement = original.lower()
+            else:
+                prefix_length = 2 if original.startswith(b"::") else 0
+                replacement = (
+                    original[:prefix_length]
+                    + original[prefix_length:prefix_length + 1].upper()
+                    + original[prefix_length + 1:].lower()
+                )
             if replacement != original:
                 replacements.append(
                     (node.start_byte, node.end_byte, replacement)
@@ -71,18 +75,20 @@ def format_text(
     text: str,
     tab_size: int = 2,
     insert_spaces: bool = True,
-    keyword_case: str = "uppercase",
+    keyword_case: str = "capitalized",
     tree: Tree | None = None,
 ) -> str:
     """Return formatted text for a Rexx/ooRexx document."""
-    if keyword_case not in {"uppercase", "lowercase", "preserve"}:
+    if keyword_case not in {
+        "uppercase", "lowercase", "capitalized"
+    }:
         raise ValueError(f"unsupported keyword case: {keyword_case}")
 
-    if keyword_case != "preserve":
-        if tree is None:
-            parser = Parser(load_language())
-            tree = parser.parse(text.encode("utf-8"))
-        text = _apply_keyword_case(text, tree, keyword_case)
+    if tree is None:
+        parser = Parser(load_language())
+        tree = parser.parse(text.encode("utf-8"))
+
+    text = _apply_keyword_case(text, tree, keyword_case)
 
     if tab_size <= 0:
         tab_size = 2

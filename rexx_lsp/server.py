@@ -169,7 +169,7 @@ def create_server(
         )
 
         if not getattr(workspace_capabilities, "configuration", False):
-            return "uppercase"
+            return "capitalized"
 
         try:
             settings = await ls.workspace_configuration_async(
@@ -181,14 +181,14 @@ def create_server(
             )
         except Exception:
             logger.warning("Unable to retrieve workspace configuration")
-            return "uppercase"
+            return "capitalized"
 
         if not settings or not isinstance(settings[0], dict):
-            return "uppercase"
+            return "capitalized"
 
         keyword_case = settings[0].get("keywordCase")
-        if keyword_case not in {"uppercase", "lowercase", "preserve"}:
-            return "uppercase"
+        if keyword_case not in {"uppercase", "lowercase", "capitalized"}:
+            return "capitalized"
 
         return keyword_case
 

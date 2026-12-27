@@ -15,6 +15,20 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 - `textDocument/formatting` (conservative indentation formatter)
 - Optional `--regina-check` pass on save for classic Rexx
 
+## Formatting
+
+The document formatter normalizes indentation for common Rexx/ooRexx
+structural constructs and supports configurable keyword casing.
+
+The `rexx-lsp.keywordCase` workspace setting accepts:
+
+- `capitalized` (default): `Say`, `If`, `::Method`
+- `uppercase`: `SAY`, `IF`, `::METHOD`
+- `lowercase`: `say`, `if`, `::method`
+
+If the setting is unavailable or contains an unsupported value,
+`capitalized` is used.
+
 ## Install
 
 ```sh
