@@ -28,4 +28,4 @@ Phase 1 features:
                         Rexx/ooRexx structural forms.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
