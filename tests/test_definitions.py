@@ -88,6 +88,58 @@ config~isValid()
     assert locs[0].range.start.line == 1
 
 
+def test_definition_of_method_uses_receiver_class(parse):
+    text = """\
+::CLASS FirstClass
+::METHOD shared
+    return 1
+
+::CLASS SecondClass
+::METHOD shared
+    return 2
+
+first = .FirstClass~new()
+second = .SecondClass~new()
+first~shared()
+second~shared()
+"""
+    tree = parse(text)
+    lines = text.splitlines()
+
+    first_point = (10, lines[10].index("shared") + 2)
+    second_point = (11, lines[11].index("shared") + 2)
+
+    first_locs = definition_at(tree, text, first_point, "file:///a.rexx")
+    second_locs = definition_at(tree, text, second_point, "file:///a.rexx")
+
+    assert len(first_locs) == 1
+    assert first_locs[0].range.start.line == 1
+
+    assert len(second_locs) == 1
+    assert second_locs[0].range.start.line == 5
+
+
+def test_definition_of_method_without_inferred_receiver_class(parse):
+    text = """\
+::CLASS FirstClass
+::METHOD shared
+    return 1
+
+::CLASS SecondClass
+::METHOD shared
+    return 2
+
+unknown~shared()
+"""
+    tree = parse(text)
+    line = text.splitlines()[8]
+    point = (8, line.index("shared") + 2)
+
+    locs = definition_at(tree, text, point, "file:///a.rexx")
+
+    assert locs == []
+
+
 def test_definition_of_new_without_source_declaration(parse):
     text = """\
 ::CLASS BuildConfig
