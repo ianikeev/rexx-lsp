@@ -47,6 +47,7 @@ class LspProcess:
             env=env,
         )
         self._id = 0
+        self.configuration: dict[str, dict] = {}
         self._inbox: queue.Queue = queue.Queue()
         self._pending: list[dict] = []
         threading.Thread(target=self._pump, daemon=True).start()
@@ -100,6 +101,18 @@ class LspProcess:
                    "params": params})
         while True:
             msg = self._next_msg()
+            if msg.get("method") == "workspace/configuration":
+                items = (msg.get("params") or {}).get("items", [])
+                result = [
+                    self.configuration.get(item.get("section"), {})
+                    for item in items
+                ]
+                self.send({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": result,
+                })
+                continue
             if msg.get("id") == rid and ("result" in msg or "error" in msg):
                 if "error" in msg:
                     raise AssertionError(f"{method} failed: {msg['error']}")
@@ -288,6 +301,63 @@ def test_full_session(server, tmp_path):
     assert result is None
     server.notify("exit", {})
     assert server.proc.wait(timeout=10) == 0
+
+def test_formatting_uses_workspace_keyword_case(tmp_path):
+    server = LspProcess()
+    try:
+        server.configuration["rexx-lsp"] = {
+            "keywordCase": "lowercase",
+        }
+
+        server.request("initialize", {
+            "processId": os.getpid(),
+            "rootUri": None,
+            "capabilities": {
+                "workspace": {
+                    "configuration": True,
+                },
+            },
+        })
+        server.notify("initialized", {})
+
+        uri = (tmp_path / "lowercase.rex").as_uri()
+        source = (
+            "::routine foo\n"
+            "say 'x'\n"
+            "do i = 1 to 2\n"
+            "say i\n"
+            "end\n"
+        )
+
+        server.notify("textDocument/didOpen", {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "rexx",
+                "version": 1,
+                "text": source,
+            },
+        })
+        server.wait_notification("textDocument/publishDiagnostics", uri)
+
+        edits = server.request("textDocument/formatting", {
+            "textDocument": {"uri": uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+
+        assert edits
+        formatted = edits[0]["newText"]
+        assert "::routine foo" in formatted
+        assert "  say 'x'" in formatted
+        assert "  do i = 1 to 2" in formatted
+        assert "    say i" in formatted
+        assert "  end" in formatted
+
+        result = server.request("shutdown", {})
+        assert result is None
+        server.notify("exit", {})
+        assert server.proc.wait(timeout=10) == 0
+    finally:
+        server.close()
 
 
 def test_oo_rexx_definition_requests(server, tmp_path):

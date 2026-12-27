@@ -162,21 +162,66 @@ def create_server(
             return None
         return types.WorkspaceEdit(changes={uri: edits})
 
+    async def get_keyword_case(ls: LanguageServer) -> str:
+        client_capabilities = ls.protocol.client_capabilities
+        workspace_capabilities = getattr(
+            client_capabilities, "workspace", None
+        )
+
+        if not getattr(workspace_capabilities, "configuration", False):
+            return "uppercase"
+
+        try:
+            settings = await ls.workspace_configuration_async(
+                types.ConfigurationParams(
+                    items=[
+                        types.ConfigurationItem(section="rexx-lsp")
+                    ]
+                )
+            )
+        except Exception:
+            logger.warning("Unable to retrieve workspace configuration")
+            return "uppercase"
+
+        if not settings or not isinstance(settings[0], dict):
+            return "uppercase"
+
+        keyword_case = settings[0].get("keywordCase")
+        if keyword_case not in {"uppercase", "lowercase", "preserve"}:
+            return "uppercase"
+
+        return keyword_case
+
     @server.feature(types.TEXT_DOCUMENT_FORMATTING)
-    def format_document(
+    async def format_document(
         ls: LanguageServer,
         params: types.DocumentFormattingParams,
     ) -> list[types.TextEdit]:
-        doc = ls.workspace.get_text_document(params.text_document.uri)
+        uri = params.text_document.uri
+        doc = ls.workspace.get_text_document(uri)
         original = doc.source
+
+        st = state.get(uri)
+        if st is None or st.text != original:
+            st = parse_doc(ls, uri)
+
+        keyword_case = await get_keyword_case(ls)
+
         formatted = formatting.format_text(
             original,
             tab_size=params.options.tab_size,
             insert_spaces=params.options.insert_spaces,
+            keyword_case=keyword_case,
+            tree=st.tree,
         )
         if formatted == original:
             return []
-        return [types.TextEdit(range=_full_range(original), new_text=formatted)]
+        return [
+            types.TextEdit(
+                range=_full_range(original),
+                new_text=formatted,
+            )
+        ]
 
     return server
 

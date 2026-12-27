@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import re
 
+from tree_sitter import Parser, Tree
+
+from .grammar import load_language
+
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DIRECTIVE_RE = re.compile(r"::[A-Za-z_][A-Za-z0-9_]*")
 _THEN_DO_RE = re.compile(r"\bTHEN\s+DO\b", re.IGNORECASE)
@@ -19,18 +23,67 @@ _THEN_DO_RE = re.compile(r"\bTHEN\s+DO\b", re.IGNORECASE)
 _DEDENTERS = {"END", "ELSE", "WHEN", "OTHERWISE"}
 _OPENERS = {"DO", "SELECT", "LOOP"}
 _DIRECTIVE_BODY_START = {"::METHOD", "::ROUTINE"}
-_STYLE_LEADERS = {
-    "IF", "THEN", "ELSE", "WHEN", "OTHERWISE", "DO", "END", "SELECT",
-    "LOOP", "CALL", "SAY", "RETURN", "EXIT", "SIGNAL", "PARSE", "USE",
-}
+
+_KEYWORD_NODE_RE = re.compile(r"^(?:::)?[A-Z][A-Z0-9_]*$")
+
+
+def _apply_keyword_case(
+    text: str,
+    tree: Tree,
+    keyword_case: str,
+) -> str:
+    if keyword_case == "preserve":
+        return text
+
+    source = text.encode("utf-8")
+    replacements: list[tuple[int, int, bytes]] = []
+    stack = [tree.root_node]
+
+    while stack:
+        node = stack.pop()
+
+        if (
+            not node.is_named
+            and _KEYWORD_NODE_RE.fullmatch(node.type)
+        ):
+            original = source[node.start_byte:node.end_byte]
+            replacement = (
+                original.upper()
+                if keyword_case == "uppercase"
+                else original.lower()
+            )
+            if replacement != original:
+                replacements.append(
+                    (node.start_byte, node.end_byte, replacement)
+                )
+
+        stack.extend(node.children)
+
+    for start, end, replacement in sorted(
+        replacements, reverse=True
+    ):
+        source = source[:start] + replacement + source[end:]
+
+    return source.decode("utf-8")
 
 
 def format_text(
     text: str,
     tab_size: int = 2,
     insert_spaces: bool = True,
+    keyword_case: str = "uppercase",
+    tree: Tree | None = None,
 ) -> str:
     """Return formatted text for a Rexx/ooRexx document."""
+    if keyword_case not in {"uppercase", "lowercase", "preserve"}:
+        raise ValueError(f"unsupported keyword case: {keyword_case}")
+
+    if keyword_case != "preserve":
+        if tree is None:
+            parser = Parser(load_language())
+            tree = parser.parse(text.encode("utf-8"))
+        text = _apply_keyword_case(text, tree, keyword_case)
+
     if tab_size <= 0:
         tab_size = 2
     indent_unit = (" " * tab_size) if insert_spaces else "\t"
@@ -53,8 +106,6 @@ def format_text(
 
         if is_directive:
             in_directive_body = False
-
-        stripped = _normalize_leading_token(stripped, token)
 
         effective_depth = block_depth
         if token in _DEDENTERS:
@@ -89,13 +140,3 @@ def _leading_token(line: str) -> str:
 def _contains_do(line: str) -> bool:
     parts = line.upper().split()
     return "DO" in parts[1:] if parts else False
-
-
-def _normalize_leading_token(line: str, token: str) -> str:
-    if not token:
-        return line
-    if token.startswith("::"):
-        return _DIRECTIVE_RE.sub(token, line, count=1)
-    if token in _STYLE_LEADERS:
-        return _WORD_RE.sub(token, line, count=1)
-    return line
