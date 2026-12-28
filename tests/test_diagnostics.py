@@ -63,3 +63,12 @@ def test_diagnostic_range_uses_utf16_columns(parse):
     assert syntax_error.range.start.character == 10
     assert syntax_error.range.end.line == 0
     assert syntax_error.range.end.character == 17
+
+
+def test_syntax_only_excludes_structure_warnings(parse):
+    text = "select\n  when x = 1 then say 'x'\nend\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text, include_warnings=False)
+
+    assert diags == []

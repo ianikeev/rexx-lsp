@@ -92,8 +92,10 @@ class _Lines:
 # ------------------------------------------------------------ diagnostics
 
 
-def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
-    """Turn tree-sitter ERROR/MISSING nodes into LSP diagnostics."""
+def collect_diagnostics(
+    tree: Tree, text: str, *, include_warnings: bool = True
+) -> list[types.Diagnostic]:
+    """Return syntax diagnostics and, optionally, structural warnings."""
     lines = _Lines(text)
     diags: list[types.Diagnostic] = []
 
@@ -124,7 +126,8 @@ def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
             visit(child)
 
     visit(tree.root_node)
-    diags.extend(_collect_structure_warnings(tree, text))
+    if include_warnings:
+        diags.extend(_collect_structure_warnings(tree, text))
     diags.sort(key=lambda d: (d.range.start.line, d.range.start.character))
     return diags
 
