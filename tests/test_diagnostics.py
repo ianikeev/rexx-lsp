@@ -48,3 +48,18 @@ def test_select_without_otherwise_warns(parse):
     diags = collect_diagnostics(tree, text)
     assert any("without OTHERWISE" in d.message for d in diags)
     assert any(d.severity.value == 2 for d in diags)  # warning
+
+
+def test_diagnostic_range_uses_utf16_columns(parse):
+    text = "say '😀'; if then\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+
+    syntax_error = next(
+        d for d in diags if "syntax error" in d.message
+    )
+    assert syntax_error.range.start.line == 0
+    assert syntax_error.range.start.character == 10
+    assert syntax_error.range.end.line == 0
+    assert syntax_error.range.end.character == 17

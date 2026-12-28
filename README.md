@@ -15,6 +15,22 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 - `textDocument/formatting` (conservative indentation formatter)
 - Optional `--regina-check` pass on save for classic Rexx
 
+## Diagnostics
+
+The server publishes diagnostics from the Tree-sitter parse on document
+open, change, and save. Diagnostics are refreshed after each document
+change and cleared when the document is closed.
+
+Syntax errors are reported from Tree-sitter `ERROR` and `MISSING` nodes.
+The server also reports selected structural warnings, such as a `SELECT`
+statement without an `OTHERWISE` clause.
+
+Diagnostic ranges use LSP UTF-16 character positions.
+
+The optional `--regina-check` flag enables an additional interpreter
+check on save for classic Rexx files. It is separate from the built-in
+Tree-sitter diagnostics and is not required for normal operation.
+
 ## Formatting
 
 The document formatter normalizes indentation for common Rexx/ooRexx
