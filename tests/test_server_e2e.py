@@ -444,7 +444,7 @@ config~isValid()
 
 
 def test_diagnostics_after_erroring_edit(server, tmp_path):
-    """didOpen of a broken file must surface tree-sitter diagnostics."""
+    """Diagnostics are published on open, refreshed on change, and cleared on close."""
     uri = (tmp_path / "broken.rex").as_uri()
     broken = "do i = 1 to 3\nsay 'no end'\n"
 
@@ -462,6 +462,14 @@ def test_diagnostics_after_erroring_edit(server, tmp_path):
     diags = msg["params"]["diagnostics"]
     assert diags, "unterminated DO must surface as a diagnostic"
     assert any("missing" in d["message"].lower() for d in diags)
+
+    # a valid full-document change must replace the previous diagnostics
+    server.notify("textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [{"text": "say 'fixed'\n"}],
+    })
+    msg = server.wait_notification("textDocument/publishDiagnostics", uri)
+    assert msg["params"]["diagnostics"] == []
 
     # close clears diagnostics
     server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
