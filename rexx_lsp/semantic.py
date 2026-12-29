@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from tree_sitter import Tree
+from tree_sitter import Node, Tree
 
 type SymbolId = str
 type ScopeId = str
@@ -373,6 +373,65 @@ def build_semantic_model(tree: Tree, text: str) -> SemanticModel:
         symbols=tuple(symbols),
         scopes=tuple(scopes),
     )
+
+
+def _constructor_class(node: Node, source: bytes) -> str | None:
+    """Return the class name for a direct .Class~new() expression."""
+    if node.type == "expr":
+        children = node.named_children
+        if len(children) != 1:
+            return None
+        node = children[0]
+
+    if node.type != "postfix_expr":
+        return None
+
+    children = node.named_children
+    if len(children) < 2:
+        return None
+
+    class_node, message_node = children[:2]
+
+    if class_node.type != "identifier":
+        return None
+
+    class_name = _node_text(class_node, source)
+    if not class_name.startswith("."):
+        return None
+
+    if message_node.type != "message_part":
+        return None
+
+    selector = message_node.named_children
+    if not selector or _node_text(selector[0], source).lower() != "new":
+        return None
+
+    return class_name[1:]
+
+
+def infer_variable_classes(tree: Tree, text: str) -> dict[str, str]:
+    """Infer variable classes from direct constructor assignments."""
+    classes: dict[str, str] = {}
+    source = text.encode("utf-8")
+
+    for node in tree.root_node.named_children:
+        if node.type != "assignment":
+            continue
+
+        name_node = node.child_by_field_name("name")
+        value_node = node.child_by_field_name("value")
+        if name_node is None or value_node is None:
+            continue
+
+        name = _node_text(name_node, source).lower()
+        class_name = _constructor_class(value_node, source)
+
+        if class_name is None:
+            classes.pop(name, None)
+        else:
+            classes[name] = class_name
+
+    return classes
 
 
 def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:

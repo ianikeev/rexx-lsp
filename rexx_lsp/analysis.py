@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from lsprotocol import types
 from tree_sitter import Node, Tree
 
-from .semantic import Symbol, build_semantic_model
+from .semantic import Symbol, build_semantic_model, infer_variable_classes
 
 # node type -> (SymbolKind, human label)
 SYMBOL_KINDS: dict[str, tuple[types.SymbolKind, str]] = {
@@ -452,9 +452,9 @@ def definition_at(
         if receiver.type != "identifier":
             return []
 
-        owner_class = _variable_classes(
-            tree, text
-        ).get(_node_text(receiver, text).lower())
+        owner_class = infer_variable_classes(tree, text).get(
+            _node_text(receiver, text).lower()
+        )
 
         if owner_class is None:
             return []
@@ -613,60 +613,3 @@ def _collect_structure_warnings(tree: Tree, text: str) -> list[types.Diagnostic]
             code="select-without-otherwise",
         ))
     return warnings
-
-def _constructor_class(node: Node, text: str) -> str | None:
-    """Return the class name for a direct .Class~new() expression."""
-    if node.type == "expr":
-        children = node.named_children
-        if len(children) != 1:
-            return None
-        node = children[0]
-
-    if node.type != "postfix_expr":
-        return None
-
-    children = node.named_children
-    if len(children) < 2:
-        return None
-
-    class_node, message_node = children[:2]
-
-    if class_node.type != "identifier":
-        return None
-
-    class_name = text.encode()[class_node.start_byte:class_node.end_byte].decode()
-    if not class_name.startswith("."):
-        return None
-
-    if message_node.type != "message_part":
-        return None
-
-    selector = message_node.named_children
-    if not selector or _node_text(selector[0], text).lower() != "new":
-        return None
-
-    return class_name[1:]
-
-
-def _variable_classes(tree: Tree, text: str) -> dict[str, str]:
-    """Infer variable classes from direct constructor assignments."""
-    classes: dict[str, str] = {}
-
-    for node in tree.root_node.named_children:
-        if node.type != "assignment":
-            continue
-
-        name_node = node.child_by_field_name("name")
-        value_node = node.child_by_field_name("value")
-        if name_node is None or value_node is None:
-            continue
-
-        name = _node_text(name_node, text).lower()
-        class_name = _constructor_class(value_node, text)
-
-        if class_name is None:
-            classes.pop(name, None)
-        else:
-            classes[name] = class_name
-
-    return classes
