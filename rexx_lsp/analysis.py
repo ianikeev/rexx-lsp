@@ -84,8 +84,13 @@ class _Lines:
         row = max(0, min(line - 1, len(self.lines) - 1))
         return types.Range(
             start=types.Position(line=row, character=0),
-            end=types.Position(line=row,
-                               character=len(self.lines[row]) if self.lines else 0),
+            end=types.Position(
+                line=row,
+                character=(
+                    _char_col_to_utf16(self.lines[row], len(self.lines[row]))
+                    if self.lines else 0
+                ),
+            ),
         )
 
 
