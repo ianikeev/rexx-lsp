@@ -215,6 +215,35 @@ def _declaration_name(node, text: str) -> tuple[str, SourceRange] | None:
     return name, _source_range(name_node)
 
 
+def _node_text(node, source: bytes) -> str:
+    return source[node.start_byte:node.end_byte].decode("utf-8")
+
+
+def _top_level_node(node):
+    """Return the direct child of the program containing node."""
+    while node.parent is not None and node.parent.parent is not None:
+        node = node.parent
+    return node
+
+
+def _reference_range(node, *, strip_leading_dot: bool = False) -> SourceRange:
+    """Return an identifier range, optionally excluding its leading dot."""
+    result = _source_range(node)
+
+    if not strip_leading_dot:
+        return result
+
+    return SourceRange(
+        start_byte=result.start_byte + 1,
+        end_byte=result.end_byte,
+        start_point=(
+            result.start_point[0],
+            result.start_point[1] + 1,
+        ),
+        end_point=result.end_point,
+    )
+
+
 def build_semantic_model(tree: Tree, text: str) -> SemanticModel:
     """Build the initial declaration and scope model for a document.
 
@@ -344,3 +373,129 @@ def build_semantic_model(tree: Tree, text: str) -> SemanticModel:
         symbols=tuple(symbols),
         scopes=tuple(scopes),
     )
+
+
+def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:
+    """Collect and conservatively resolve navigable name references.
+
+    Recognized roles:
+      - routine_call
+      - label_target
+      - class_reference
+      - method_selector
+
+    Method selectors are collected but deliberately left unresolved:
+    resolving them requires receiver-class inference.
+    """
+    model = build_semantic_model(tree, text)
+
+    symbols_by_id = {symbol.id: symbol for symbol in model.symbols}
+
+    routines: dict[str, list[Symbol]] = {}
+    classes: dict[str, list[Symbol]] = {}
+    labels: dict[tuple[ScopeId, str], list[Symbol]] = {}
+
+    for symbol in model.symbols:
+        name = symbol.name.lower()
+
+        if symbol.kind == "routine":
+            routines.setdefault(name, []).append(symbol)
+        elif symbol.kind == "class":
+            classes.setdefault(name, []).append(symbol)
+        elif symbol.kind == "label":
+            labels.setdefault((symbol.scope_id, name), []).append(symbol)
+
+    # Reconstruct the active body scope for each top-level syntax node.
+    # This follows the same ordering rules as build_semantic_model().
+    scopes_by_node: dict[tuple[int, int, str], ScopeId] = {}
+    current_class_scope: ScopeId | None = None
+    current_body_scope: ScopeId | None = None
+
+    for top_node in tree.root_node.named_children:
+        if top_node.type == "class_directive":
+            symbol_id = f"symbol:class:{top_node.start_byte}"
+            symbol = symbols_by_id.get(symbol_id)
+            current_class_scope = (
+                f"scope:class:{top_node.start_byte}"
+                if symbol is not None
+                else None
+            )
+            current_body_scope = None
+
+        elif top_node.type == "method_directive":
+            current_body_scope = f"scope:method:{top_node.start_byte}"
+
+        elif top_node.type == "routine_directive":
+            current_body_scope = f"scope:routine:{top_node.start_byte}"
+
+        active_scope = (
+            current_body_scope
+            or current_class_scope
+            or model.root_scope_id
+        )
+
+        scopes_by_node[
+            (top_node.start_byte, top_node.end_byte, top_node.type)
+        ] = active_scope
+
+    source = text.encode("utf-8")
+    references: list[Reference] = []
+
+    def visit(node) -> None:
+        if node.type == "identifier":
+            parent = node.parent
+            role: str | None = None
+            symbol_id: SymbolId | None = None
+            source_range = _reference_range(node)
+
+            if parent is not None and parent.type == "call_instruction":
+                role = "routine_call"
+                name = _node_text(node, source).lower()
+                matches = routines.get(name, [])
+                if len(matches) == 1:
+                    symbol_id = matches[0].id
+
+            elif parent is not None and parent.type == "signal_instruction":
+                role = "label_target"
+                name = _node_text(node, source).lower()
+                top_node = _top_level_node(node)
+                scope_id = scopes_by_node.get(
+                    (top_node.start_byte, top_node.end_byte, top_node.type)
+                )
+                matches = (
+                    labels.get((scope_id, name), [])
+                    if scope_id is not None
+                    else []
+                )
+                if len(matches) == 1:
+                    symbol_id = matches[0].id
+
+            elif parent is not None and parent.type == "message_part":
+                role = "method_selector"
+
+            else:
+                value = _node_text(node, source)
+                if value.startswith(".") and len(value) > 1:
+                    role = "class_reference"
+                    source_range = _reference_range(
+                        node,
+                        strip_leading_dot=True,
+                    )
+                    matches = classes.get(value[1:].lower(), [])
+                    if len(matches) == 1:
+                        symbol_id = matches[0].id
+
+            if role is not None:
+                references.append(
+                    Reference(
+                        range=source_range,
+                        role=role,
+                        symbol_id=symbol_id,
+                    )
+                )
+
+        for child in node.named_children:
+            visit(child)
+
+    visit(tree.root_node)
+    return tuple(references)

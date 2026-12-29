@@ -10,6 +10,7 @@ from rexx_lsp.semantic import (
     SourceRange,
     Symbol,
     build_semantic_model,
+    collect_references,
 )
 
 from conftest import OO_SAMPLE
@@ -398,3 +399,119 @@ second_label:
     assert label.scope_id == second_scope.id
     assert label.id in second_scope.symbol_ids
     assert label.id not in first_method_scope.symbol_ids
+
+
+def test_collect_references_classifies_routine_calls(parse):
+    text = """\
+::routine helper
+  return 1
+::routine caller
+  call helper
+"""
+    references = collect_references(parse(text), text)
+
+    assert len(references) == 1
+    reference = references[0]
+    assert reference.role == "routine_call"
+    assert reference.symbol_id is not None
+
+
+def test_collect_references_classifies_label_targets(parse):
+    text = """\
+::routine caller
+  signal done
+  done:
+  return 1
+"""
+    references = collect_references(parse(text), text)
+
+    assert len(references) == 1
+    reference = references[0]
+    assert reference.role == "label_target"
+    assert reference.symbol_id is not None
+
+
+def test_collect_references_does_not_resolve_label_in_another_scope(parse):
+    text = """\
+::routine first
+  done:
+  return 1
+::routine second
+  signal done
+  return 1
+"""
+    references = collect_references(parse(text), text)
+
+    assert len(references) == 1
+    assert references[0].role == "label_target"
+    assert references[0].symbol_id is None
+
+
+def test_collect_references_classifies_class_references(parse):
+    text = """\
+::class BuildConfig
+::routine caller
+  config = .BuildConfig~new()
+"""
+    references = collect_references(parse(text), text)
+
+    class_references = [
+        reference
+        for reference in references
+        if reference.role == "class_reference"
+    ]
+
+    assert len(class_references) == 1
+    reference = class_references[0]
+    assert reference.symbol_id is not None
+    assert reference.range.start_point == (2, 12)
+    assert reference.range.end_point == (2, 23)
+
+
+def test_collect_references_leaves_method_selectors_unresolved(parse):
+    text = """\
+::class BuildConfig
+::method isValid
+  return 1
+::routine caller
+  config = .BuildConfig~new()
+  say config~isValid()
+"""
+    references = collect_references(parse(text), text)
+
+    method_references = [
+        reference
+        for reference in references
+        if reference.role == "method_selector"
+    ]
+
+    assert len(method_references) == 2
+    assert all(reference.symbol_id is None for reference in method_references)
+
+
+def test_collect_references_leaves_unknown_routines_unresolved(parse):
+    text = """\
+::routine caller
+  call missing
+"""
+    references = collect_references(parse(text), text)
+
+    assert len(references) == 1
+    assert references[0].role == "routine_call"
+    assert references[0].symbol_id is None
+
+
+def test_collect_references_leaves_ambiguous_routines_unresolved(parse):
+    text = """\
+::routine helper
+  return 1
+::routine helper
+  return 2
+::routine caller
+  call helper
+"""
+    references = collect_references(parse(text), text)
+
+    assert len(references) == 1
+    assert references[0].role == "routine_call"
+    assert references[0].symbol_id is None
