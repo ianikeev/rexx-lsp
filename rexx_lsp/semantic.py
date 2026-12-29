@@ -197,7 +197,8 @@ def _declaration_name(node, text: str) -> tuple[str, SourceRange] | None:
     if name_node is None:
         return None
 
-    name = text[name_node.start_byte:name_node.end_byte]
+    source = text.encode("utf-8")
+    name = source[name_node.start_byte:name_node.end_byte].decode("utf-8")
 
     # Match analysis._directive_name(): string directive names are
     # represented with their surrounding quotes in the syntax tree.

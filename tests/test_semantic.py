@@ -615,3 +615,11 @@ config~shared()
 
     assert len(method_references) == 1
     assert method_references[0].symbol_id is None
+
+
+def test_build_semantic_model_handles_unicode_before_declaration(parse):
+    text = "/* café */\n::class Account\n"
+    model = build_semantic_model(parse(text), text)
+
+    assert len(model.symbols) == 1
+    assert model.symbols[0].name == "Account"
