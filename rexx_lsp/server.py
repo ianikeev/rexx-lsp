@@ -187,7 +187,7 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        items = completion.completions_for(st.text, point)
+        items = completion.completions_for(st.text, point, tree=st.tree)
         return types.CompletionList(is_incomplete=False, items=items)
 
     @server.feature(types.TEXT_DOCUMENT_HOVER)
