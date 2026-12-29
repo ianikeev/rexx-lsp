@@ -882,7 +882,7 @@ def signature_help_at(
     source = text.encode("utf-8")
     call_text = source[call_node.start_byte:call_node.end_byte].decode("utf-8")
     match = re.match(
-        r"(?is)^\s*CALL\s+([A-Za-z_!?][A-Za-z0-9_!?]*)\b",
+        r"(?is)^\s*CALL\s+([A-Za-z_!?][A-Za-z0-9_!?]*)(?![A-Za-z0-9_!?])",
         call_text,
     )
     if match is None:
