@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 from lsprotocol import types
 from tree_sitter import Node, Tree
 
-from .semantic import Symbol, build_semantic_model, infer_variable_classes
+from .semantic import (
+        Symbol,
+        build_semantic_model,
+        collect_references,
+        infer_variable_classes,
+)
 
 # node type -> (SymbolKind, human label)
 SYMBOL_KINDS: dict[str, tuple[types.SymbolKind, str]] = {
@@ -385,6 +390,72 @@ def _definition_locations(
         ))
 
     return found
+
+
+def symbol_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> Symbol | None:
+    """Resolve the semantic symbol at a source position."""
+    row, col = point
+    lines = text.split("\n")
+
+    if row < 0 or row >= len(lines):
+        return None
+
+    line = lines[row]
+    if col < 0 or col >= len(line):
+        return None
+
+    byte_col = len(line[:col].encode("utf-8"))
+    byte_end = byte_col + len(line[col].encode("utf-8"))
+
+    byte_offset = (
+        len("\n".join(lines[:row]).encode("utf-8"))
+        + (1 if row else 0)
+        + byte_col
+    )
+
+    model = build_semantic_model(tree, text)
+    symbols_by_id = {symbol.id: symbol for symbol in model.symbols}
+
+    # Declaration sites are represented by their symbol's declaration range.
+    for symbol in model.symbols:
+        source_range = symbol.declaration
+        if source_range.start_byte <= byte_offset < source_range.end_byte:
+            return symbol
+
+    # References are resolved by symbol identity, not spelling.
+    references = collect_references(tree, text)
+
+    # Find the syntax node under the cursor. This also handles class
+    # references such as .BuildConfig, whose semantic range excludes ".".
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col),
+        (row, byte_end),
+    )
+
+    while node is not None and node.type not in {"identifier", "string"}:
+        node = node.parent
+
+    if node is None:
+        return None
+
+    for reference in references:
+        if reference.symbol_id is None:
+            continue
+
+        source_range = reference.range
+        if (
+            node.start_byte <= source_range.start_byte
+            and source_range.end_byte <= node.end_byte
+            and node.start_byte <= byte_offset < node.end_byte
+        ):
+            return symbols_by_id.get(reference.symbol_id)
+
+    return None
+
 
 def definitions_at(
     tree: Tree,
