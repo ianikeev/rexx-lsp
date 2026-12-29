@@ -410,12 +410,27 @@ def _constructor_class(node: Node, source: bytes) -> str | None:
     return class_name[1:]
 
 
-def infer_variable_classes(tree: Tree, text: str) -> dict[str, str]:
+def infer_variable_classes(
+    tree: Tree,
+    text: str,
+) -> dict[tuple[ScopeId, str], str]:
     """Infer variable classes from direct constructor assignments."""
-    classes: dict[str, str] = {}
+    model = build_semantic_model(tree, text)
+    classes: dict[tuple[ScopeId, str], str] = {}
     source = text.encode("utf-8")
 
+    current_class_scope: ScopeId | None = None
+    current_body_scope: ScopeId | None = None
+
     for node in tree.root_node.named_children:
+        if node.type == "class_directive":
+            current_class_scope = f"scope:class:{node.start_byte}"
+            current_body_scope = None
+        elif node.type == "method_directive":
+            current_body_scope = f"scope:method:{node.start_byte}"
+        elif node.type == "routine_directive":
+            current_body_scope = f"scope:routine:{node.start_byte}"
+
         if node.type != "assignment":
             continue
 
@@ -424,13 +439,19 @@ def infer_variable_classes(tree: Tree, text: str) -> dict[str, str]:
         if name_node is None or value_node is None:
             continue
 
+        scope_id = (
+            current_body_scope
+            or current_class_scope
+            or model.root_scope_id
+        )
         name = _node_text(name_node, source).lower()
+        key = (scope_id, name)
         class_name = _constructor_class(value_node, source)
 
         if class_name is None:
-            classes.pop(name, None)
+            classes.pop(key, None)
         else:
-            classes[name] = class_name
+            classes[key] = class_name
 
     return classes
 
@@ -563,10 +584,17 @@ def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:
                         receiver = message.named_children[0]
 
                         if receiver.type == "identifier":
-                            owner_class = variable_classes.get(
-                                _node_text(receiver, source).lower()
+                            top_node = _top_level_node(node)
+                            scope_id = scopes_by_node.get(
+                                (top_node.start_byte, top_node.end_byte, top_node.type)
                             )
-
+                            owner_class = (
+                                variable_classes.get(
+                                    (scope_id, _node_text(receiver, source).lower())
+                                )
+                                if scope_id is not None
+                                else None
+                            )
                             if owner_class is not None:
                                 matches = methods.get(
                                     (

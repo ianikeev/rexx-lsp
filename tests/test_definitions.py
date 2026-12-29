@@ -151,3 +151,18 @@ config = .BuildConfig~new()
     locs = definition_at(tree, text, point, "file:///a.rexx")
 
     assert locs == []
+
+
+def test_definition_of_class_reference_after_unicode(parse):
+    text = """\
+/* café */
+::CLASS BuildConfig
+config = .BuildConfig~new()
+"""
+    tree = parse(text)
+    point = (2, text.splitlines()[2].index("BuildConfig") + 1)
+
+    locs = definition_at(tree, text, point, "file:///a.rexx")
+
+    assert len(locs) == 1
+    assert locs[0].range.start.line == 1

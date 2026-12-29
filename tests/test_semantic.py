@@ -623,3 +623,50 @@ def test_build_semantic_model_handles_unicode_before_declaration(parse):
 
     assert len(model.symbols) == 1
     assert model.symbols[0].name == "Account"
+
+
+def test_collect_references_scopes_receiver_class_inference(parse):
+    text = """\
+::class FirstClass
+::method shared
+  return 1
+
+::class SecondClass
+::method shared
+  return 2
+
+::routine firstCaller
+  item = .FirstClass~new()
+  item~shared()
+
+::routine secondCaller
+  item = .SecondClass~new()
+  item~shared()
+"""
+    model = build_semantic_model(parse(text), text)
+    references = collect_references(parse(text), text)
+
+    method_references = [
+        reference
+        for reference in references
+        if reference.role == "method_selector"
+        and reference.range.start_point[0] in (10, 14)
+    ]
+
+    methods_by_class = {
+        next(
+            symbol.name
+            for symbol in model.symbols
+            if symbol.id == scope.owner_symbol_id
+        ): next(
+            symbol
+            for symbol in model.symbols
+            if symbol.kind == "method" and symbol.scope_id == scope.id
+        )
+        for scope in model.scopes
+        if scope.kind == "class"
+    }
+
+    assert len(method_references) == 2
+    assert method_references[0].symbol_id == methods_by_class["FirstClass"].id
+    assert method_references[1].symbol_id == methods_by_class["SecondClass"].id

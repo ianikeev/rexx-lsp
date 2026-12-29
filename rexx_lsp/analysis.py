@@ -21,6 +21,7 @@ from .semantic import (
         build_semantic_model,
         collect_references,
         infer_variable_classes,
+        _top_level_node,
 )
 
 # node type -> (SymbolKind, human label)
@@ -198,7 +199,7 @@ def _missing_token_message(token_type: str) -> str:
 
 
 def _snippet(node: Node, text: str) -> str:
-    raw = text[node.start_byte:node.end_byte].strip()
+    raw = _node_text(node, text).strip()
     raw = raw[:MAX_SNIPPET] + ("..." if len(raw) > MAX_SNIPPET else "")
     return f"'{raw}'" if raw else ""
 
@@ -207,7 +208,8 @@ def _snippet(node: Node, text: str) -> str:
 
 
 def _node_text(node: Node, text: str) -> str:
-    return text[node.start_byte:node.end_byte]
+    """Return a syntax node's text using its UTF-8 byte range."""
+    return text.encode("utf-8")[node.start_byte:node.end_byte].decode("utf-8")
 
 
 def _directive_name(node: Node, text: str) -> str | None:
@@ -472,10 +474,10 @@ def definition_at(
     text: str,
     point: tuple[int, int],
     uri: str,
-) -> list[Location]:
-    """Resolve the definition at a cursor position."""
-    lines = text.split("\n")
+) -> list[types.Location]:
+    """Resolve the definition at a source position."""
     row, col = point
+    lines = text.split("\n")
 
     if row < 0 or row >= len(lines):
         return []
@@ -492,16 +494,18 @@ def definition_at(
         (row, byte_end),
     )
 
-    while node is not None and node.type != "identifier":
+    while node is not None and node.type not in {"identifier", "string"}:
         node = node.parent
 
     if node is None:
         return []
 
     name = _node_text(node, text)
+    if not name:
+        return []
 
-    # Class reference: .BuildConfig
-    if name.startswith("."):
+    # A dot-prefixed identifier denotes a class reference.
+    if node.type == "identifier" and name.startswith("."):
         return _definition_locations(
             tree,
             text,
@@ -510,37 +514,70 @@ def definition_at(
             kinds={"class_directive"},
         )
 
-    # Method selector: config~isValid()
-    if node.parent is not None and node.parent.type == "message_part":
-        if name.lower() == "new":
-            return []
+    parent = node.parent
 
-        message = node.parent.parent
-        if message is None or message.type != "message_assignment":
-            return []
+    if parent is None or parent.type != "message_part":
+        return _definition_locations(tree, text, name, uri)
 
-        receiver = message.named_children[0]
-        if receiver.type != "identifier":
-            return []
+    message = parent.parent
+    if message is None:
+        return []
 
-        owner_class = infer_variable_classes(tree, text).get(
-            _node_text(receiver, text).lower()
-        )
+    children = message.named_children
+    if not children:
+        return []
 
-        if owner_class is None:
-            return []
+    receiver = children[0]
+    if receiver.type != "identifier":
+        return []
 
-        return _definition_locations(
-            tree,
-            text,
-            name,
-            uri,
-            kinds={"method_directive"},
-            owner_class=owner_class,
-        )
+    receiver_name = _node_text(receiver, text)
 
-    # Other identifiers: retain generic lookup.
-    return definitions_at(tree, text, name, uri)
+    # Ordinary method sends are represented by message_assignment.
+    if message.type != "message_assignment":
+        return []
+
+    model = build_semantic_model(tree, text)
+    variable_classes = infer_variable_classes(tree, text)
+
+    top_node = _top_level_node(node)
+
+    current_class_scope = None
+    current_body_scope = None
+    scope_id = model.root_scope_id
+
+    for candidate in tree.root_node.named_children:
+        if candidate.type == "class_directive":
+            current_class_scope = f"scope:class:{candidate.start_byte}"
+            current_body_scope = None
+        elif candidate.type == "method_directive":
+            current_body_scope = f"scope:method:{candidate.start_byte}"
+        elif candidate.type == "routine_directive":
+            current_body_scope = f"scope:routine:{candidate.start_byte}"
+
+        if candidate == top_node:
+            scope_id = (
+                current_body_scope
+                or current_class_scope
+                or model.root_scope_id
+            )
+            break
+
+    owner_class = variable_classes.get(
+        (scope_id, receiver_name.lower())
+    )
+    if owner_class is None:
+        return []
+
+    return _definition_locations(
+        tree,
+        text,
+        name,
+        uri,
+        kinds={"method_directive"},
+        owner_class=owner_class,
+    )
+
 
 def word_at(text: str, point: tuple[int, int]) -> str:
     """Rexx identifier under a (row, char-col) point.
