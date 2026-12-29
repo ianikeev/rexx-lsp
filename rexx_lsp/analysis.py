@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from lsprotocol import types
 from tree_sitter import Node, Tree
 
+from .semantic import Symbol, build_semantic_model
+
 # node type -> (SymbolKind, human label)
 SYMBOL_KINDS: dict[str, tuple[types.SymbolKind, str]] = {
     "class_directive": (types.SymbolKind.Class, "class"),
@@ -298,50 +300,47 @@ def _add(
 
 # ------------------------------------------------------------- definitions
 
-
 @dataclass(frozen=True)
 class Definition:
     """A navigable definition site."""
 
-    name: str
-    node: Node
-    kind_label: str
+    symbol: Symbol
     owner_class: str | None = None
 
 
+_KIND_NODE_TYPES = {
+    "class": "class_directive",
+    "method": "method_directive",
+    "routine": "routine_directive",
+    "attribute": "attribute_directive",
+    "constant": "constant_directive",
+    "label": "label",
+}
+
+
 def collect_definitions(tree: Tree, text: str) -> dict[str, list[Definition]]:
-    """Map lowercase name -> definition sites."""
+    """Map lowercase name -> semantic definition sites."""
+    model = build_semantic_model(tree, text)
+
+    scopes = {scope.id: scope for scope in model.scopes}
+    symbols = {symbol.id: symbol for symbol in model.symbols}
+
     table: dict[str, list[Definition]] = {}
-    current_class: str | None = None
 
-    for node in tree.root_node.named_children:
-        if node.type == "class_directive":
-            current_class = _directive_name(node, text)
+    for symbol in model.symbols:
+        owner_class = None
 
-        if node.type not in DEFINABLE:
-            continue
+        if symbol.kind in {"method", "attribute", "constant"}:
+            scope = scopes[symbol.scope_id]
 
-        name = _directive_name(node, text)
-        if not name:
-            continue
+            if scope.kind == "class" and scope.owner_symbol_id is not None:
+                owner = symbols[scope.owner_symbol_id]
+                owner_class = owner.name
 
-        label = SYMBOL_KINDS[node.type][1]
-        owner = (
-            current_class
-            if node.type in (
-                "method_directive",
-                "attribute_directive",
-                "constant_directive",
-            )
-            else None
-        )
-
-        table.setdefault(name.lower(), []).append(
+        table.setdefault(symbol.name.lower(), []).append(
             Definition(
-                name=name,
-                node=node,
-                kind_label=label,
-                owner_class=owner,
+                symbol=symbol,
+                owner_class=owner_class,
             )
         )
 
@@ -364,22 +363,24 @@ def _definition_locations(
     found: list[types.Location] = []
 
     for definition in collect_definitions(tree, text).get(name.lower(), []):
-        if kinds is not None and definition.node.type not in kinds:
-            continue
+        symbol = definition.symbol
+
+        if kinds is not None:
+            node_type = _KIND_NODE_TYPES[symbol.kind]
+            if node_type not in kinds:
+                continue
 
         if owner_class is not None:
             if (definition.owner_class or "").lower() != owner_class.lower():
                 continue
 
-        name_node = definition.node.child_by_field_name("name")
-        if name_node is None:
-            continue
+        source_range = symbol.declaration
 
         found.append(types.Location(
             uri=uri,
             range=lines.range(
-                (name_node.start_point.row, name_node.start_point.column),
-                (name_node.end_point.row, name_node.end_point.column),
+                source_range.start_point,
+                source_range.end_point,
             ),
         ))
 
