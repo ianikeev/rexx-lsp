@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 name = "rexx-lsp"
 version = "0.2.0"
 description = "Language server for Rexx and ooRexx, built on the tree-sitter-rexx grammar"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = "GPL-3.0-or-later"
 authors = [
     { name = "Igor Anikeev", email = "ianikeev@users.noreply.github.com" },
