@@ -94,10 +94,6 @@ def test_semantic_model_groups_its_components():
     assert model.references == (reference,)
 
 
-
-import pytest
-
-
 def make_valid_model() -> SemanticModel:
     declaration = SourceRange(0, 10, (0, 0), (0, 10))
     symbol = Symbol(
@@ -297,3 +293,108 @@ def test_build_semantic_model_uses_name_token_range(parse):
     assert OO_SAMPLE[
         account.declaration.start_byte:account.declaration.end_byte
     ] == '"Account"'
+
+
+def test_build_semantic_model_separates_multiple_classes(parse):
+    source = """\
+::class First
+::method first
+  return 1
+::class Second
+::method second
+  return 2
+"""
+    model = build_semantic_model(parse(source), source)
+
+    first = next(s for s in model.symbols if s.name == "First")
+    second = next(s for s in model.symbols if s.name == "Second")
+
+    first_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == first.id
+    )
+    second_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == second.id
+    )
+
+    assert [
+        next(s for s in model.symbols if s.id == symbol_id).name
+        for symbol_id in first_scope.symbol_ids
+    ] == ["first"]
+
+    assert [
+        next(s for s in model.symbols if s.id == symbol_id).name
+        for symbol_id in second_scope.symbol_ids
+    ] == ["second"]
+
+
+def test_build_semantic_model_handles_method_without_class(parse):
+    source = """\
+::method standalone
+  return 1
+"""
+    model = build_semantic_model(parse(source), source)
+
+    method = next(s for s in model.symbols if s.name == "standalone")
+    root = next(s for s in model.scopes if s.id == model.root_scope_id)
+    method_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == method.id
+    )
+
+    assert method.scope_id == root.id
+    assert method.id in root.symbol_ids
+    assert method_scope.parent_id == root.id
+
+
+def test_build_semantic_model_assigns_labels_to_current_scope(parse):
+    source = """\
+::class First
+outside_class_body:
+  say 1
+::routine helper
+inside_routine:
+  return 1
+"""
+    model = build_semantic_model(parse(source), source)
+
+    first = next(s for s in model.symbols if s.name == "First")
+    helper = next(s for s in model.symbols if s.name == "helper")
+    outside = next(s for s in model.symbols if s.name == "outside_class_body")
+    inside = next(s for s in model.symbols if s.name == "inside_routine")
+
+    class_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == first.id
+    )
+    routine_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == helper.id
+    )
+
+    assert outside.scope_id == class_scope.id
+    assert inside.scope_id == routine_scope.id
+
+
+def test_build_semantic_model_new_class_resets_current_body(parse):
+    source = """\
+::class First
+::method first
+  return 1
+::class Second
+second_label:
+  say 2
+"""
+    model = build_semantic_model(parse(source), source)
+
+    first = next(s for s in model.symbols if s.name == "First")
+    second = next(s for s in model.symbols if s.name == "Second")
+    label = next(s for s in model.symbols if s.name == "second_label")
+
+    second_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == second.id
+    )
+    first_method = next(s for s in model.symbols if s.name == "first")
+    first_method_scope = next(
+        s for s in model.scopes if s.owner_symbol_id == first_method.id
+    )
+
+    assert label.scope_id == second_scope.id
+    assert label.id in second_scope.symbol_ids
+    assert label.id not in first_method_scope.symbol_ids
