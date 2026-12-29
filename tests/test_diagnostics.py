@@ -134,3 +134,34 @@ def test_missing_token_is_preserved(parse):
 
     assert len(missing) == 1
     assert missing[0].message == "Expected ')'."
+
+
+def test_incomplete_if_buffer_does_not_report_syntax_error(parse):
+    text = "if a = 1 then\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+
+    assert not any(d.code == "syntax-error" for d in diags)
+    assert not any(d.code == "missing-token" for d in diags)
+
+
+def test_incomplete_expression_is_reported(parse):
+    text = "say 1 +\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+
+    assert any(d.code == "syntax-error" for d in diags)
+
+
+def test_incomplete_parenthesized_expression_reports_missing_token(parse):
+    text = "say (1 + 2\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+
+    assert any(
+        d.code == "missing-token" and d.message == "Expected ')'."
+        for d in diags
+    )
