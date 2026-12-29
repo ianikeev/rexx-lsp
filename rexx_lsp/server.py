@@ -201,6 +201,15 @@ def create_server(
         word = analysis.word_at(st.text, point)
         return hover.hover_for_word(word)
 
+    @server.feature(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT)
+    def document_highlights(
+        ls: LanguageServer, params: types.DocumentHighlightParams
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        return analysis.document_highlights_at(st.tree, st.text, point)
+
     @server.feature(types.TEXT_DOCUMENT_REFERENCES)
     def references(ls: LanguageServer, params: types.ReferenceParams):
         uri = params.text_document.uri

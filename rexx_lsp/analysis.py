@@ -649,6 +649,48 @@ def references_at(
     return out
 
 
+def document_highlights_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> list[types.DocumentHighlight]:
+    """Return same-document highlights for a resolved semantic symbol.
+
+    Declarations are writes; resolved name references are reads. The
+    current semantic resolver deliberately limits this to navigable
+    declarations and references, rather than guessing at variable usage.
+    """
+    symbol = symbol_at(tree, text, point)
+    if symbol is None:
+        return []
+
+    lines = _Lines(text)
+    declaration = symbol.declaration
+    highlights = [types.DocumentHighlight(
+        range=lines.range(
+            declaration.start_point, declaration.end_point
+        ),
+        kind=types.DocumentHighlightKind.Write,
+    )]
+
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
+        source_range = reference.range
+        highlights.append(types.DocumentHighlight(
+            range=lines.range(
+                source_range.start_point, source_range.end_point
+            ),
+            kind=types.DocumentHighlightKind.Read,
+        ))
+
+    highlights.sort(key=lambda item: (
+        item.range.start.line, item.range.start.character,
+        item.range.end.line, item.range.end.character,
+    ))
+    return highlights
+
+
 def rename_edits_at(
     tree: Tree,
     text: str,

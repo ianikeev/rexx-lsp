@@ -176,6 +176,7 @@ def test_full_session(server, tmp_path):
     assert "completionProvider" in caps
     assert caps.get("hoverProvider")
     assert caps.get("referencesProvider")
+    assert caps.get("documentHighlightProvider")
     assert caps.get("renameProvider")
     assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
@@ -260,6 +261,18 @@ def test_full_session(server, tmp_path):
     assert result
     assert "**Routine** `FOO`" in result["contents"]["value"]
     assert "::routine FOO" in result["contents"]["value"]
+
+    # -- document highlights --------------------------------------------
+    result = server.request("textDocument/documentHighlight", {
+        "textDocument": {"uri": uri},
+        "position": {
+            "line": line_no,
+            "character": lines[line_no].index("foo"),
+        },
+    })
+    assert result
+    assert len(result) >= 2
+    assert {item["kind"] for item in result} == {2, 3}
 
     # -- references -----------------------------------------------------
     result = server.request("textDocument/references", {
