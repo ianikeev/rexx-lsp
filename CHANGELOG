@@ -1,0 +1,7 @@
+v0.2.0:
+
+- Incremental Tree-sitter parsing.
+- UTF-16/UTF-8 edit-position handling.
+- Document version tracking.
+- Document synchronization and recovery.
+- Regression coverage for incremental tree reuse.
