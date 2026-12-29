@@ -454,6 +454,28 @@ def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:
     classes: dict[str, list[Symbol]] = {}
     labels: dict[tuple[ScopeId, str], list[Symbol]] = {}
 
+    class_names_by_scope = {
+        scope.id: symbols_by_id[scope.owner_symbol_id].name
+        for scope in model.scopes
+        if (
+            scope.kind == "class"
+            and scope.owner_symbol_id in symbols_by_id
+        )
+    }
+
+    methods: dict[tuple[str, str], list[Symbol]] = {}
+
+    for symbol in model.symbols:
+        if symbol.kind != "method":
+            continue
+
+        owner_class = class_names_by_scope.get(symbol.scope_id)
+        if owner_class is not None:
+            key = (owner_class.lower(), symbol.name.lower())
+            methods.setdefault(key, []).append(symbol)
+
+    variable_classes = infer_variable_classes(tree, text)
+
     for symbol in model.symbols:
         name = symbol.name.lower()
 
@@ -532,6 +554,32 @@ def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:
             elif parent is not None and parent.type == "message_part":
                 role = "method_selector"
 
+                if _node_text(node, source).lower() != "new":
+                    message = parent.parent
+
+                    if (
+                        message is not None
+                        and message.type == "message_assignment"
+                        and message.named_children
+                    ):
+                        receiver = message.named_children[0]
+
+                        if receiver.type == "identifier":
+                            owner_class = variable_classes.get(
+                                _node_text(receiver, source).lower()
+                            )
+
+                            if owner_class is not None:
+                                matches = methods.get(
+                                    (
+                                        owner_class.lower(),
+                                     _node_text(node, source).lower()
+                                    ),
+                                    [],
+                                )
+
+                                if len(matches) == 1:
+                                    symbol_id = matches[0].id
             else:
                 value = _node_text(node, source)
                 if value.startswith(".") and len(value) > 1:

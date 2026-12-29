@@ -515,3 +515,103 @@ def test_collect_references_leaves_ambiguous_routines_unresolved(parse):
     assert len(references) == 1
     assert references[0].role == "routine_call"
     assert references[0].symbol_id is None
+
+
+def test_collect_references_resolves_method_selector(parse):
+    text = """\
+::class BuildConfig
+::method isValid
+  return 1
+
+config = .BuildConfig~new()
+config~isValid()
+"""
+    model = build_semantic_model(parse(text), text)
+    references = collect_references(parse(text), text)
+
+    method_references = [
+        reference
+        for reference in references
+        if reference.role == "method_selector"
+        and reference.range.start_point[0] == 5
+    ]
+
+    method = next(
+        symbol for symbol in model.symbols
+        if symbol.kind == "method" and symbol.name == "isValid"
+    )
+
+    assert len(method_references) == 1
+    assert method_references[0].symbol_id == method.id
+
+
+def test_collect_references_resolves_method_by_receiver_class(parse):
+    text = """\
+::class FirstClass
+::method shared
+  return 1
+
+::class SecondClass
+::method shared
+  return 2
+
+first = .FirstClass~new()
+second = .SecondClass~new()
+first~shared()
+second~shared()
+"""
+    model = build_semantic_model(parse(text), text)
+    references = collect_references(parse(text), text)
+
+    method_references = [
+        reference
+        for reference in references
+        if reference.role == "method_selector"
+        and reference.range.start_point[0] in (10, 11)
+    ]
+
+    methods = {
+        symbol.scope_id: symbol
+        for symbol in model.symbols
+        if symbol.kind == "method"
+    }
+    classes = {
+        scope.id: model_symbol.name
+        for scope in model.scopes
+        if scope.kind == "class"
+        for model_symbol in model.symbols
+        if model_symbol.id == scope.owner_symbol_id
+    }
+
+    expected = {
+        classes[scope_id]: symbol.id
+        for scope_id, symbol in methods.items()
+    }
+
+    assert len(method_references) == 2
+    assert method_references[0].symbol_id == expected["FirstClass"]
+    assert method_references[1].symbol_id == expected["SecondClass"]
+
+
+def test_collect_references_leaves_ambiguous_methods_unresolved(parse):
+    text = """\
+::class BuildConfig
+::method shared
+  return 1
+::method shared
+  return 2
+
+config = .BuildConfig~new()
+config~shared()
+"""
+    references = collect_references(parse(text), text)
+
+    method_references = [
+        reference
+        for reference in references
+        if reference.role == "method_selector"
+        and reference.range.start_point[0] == 6
+    ]
+
+    assert len(method_references) == 1
+    assert method_references[0].symbol_id is None
