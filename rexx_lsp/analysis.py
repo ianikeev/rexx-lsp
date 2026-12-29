@@ -459,6 +459,164 @@ def symbol_at(
     return None
 
 
+
+# ------------------------------------------------------ semantic tokens
+
+SEMANTIC_TOKEN_TYPES = [
+    "class", "method", "function", "property", "enumMember",
+    "variable", "keyword", "string", "number", "comment", "operator",
+]
+SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly"]
+
+
+def semantic_tokens(tree: Tree, text: str) -> list[int]:
+    """Return full-document semantic tokens in LSP's delta-encoded form.
+
+    Syntax categories come from Tree-sitter leaves; document-local symbol
+    identity refines declarations and resolved references. Unknown identifiers
+    remain variables rather than being assigned speculative types.
+    """
+    source = text.encode("utf-8")
+    lines = _Lines(text)
+    model = build_semantic_model(tree, text)
+    symbols = {symbol.id: symbol for symbol in model.symbols}
+
+    declarations = {
+        (symbol.declaration.start_byte, symbol.declaration.end_byte): symbol
+        for symbol in model.symbols
+    }
+    references = {
+        (reference.range.start_byte, reference.range.end_byte): reference
+        for reference in collect_references(tree, text)
+        if reference.symbol_id is not None
+    }
+
+    from .completion import BUILTINS
+
+    builtin_names = {name.upper() for name in BUILTINS}
+    token_index = {name: index for index, name in enumerate(SEMANTIC_TOKEN_TYPES)}
+    modifier_index = {
+        name: index for index, name in enumerate(SEMANTIC_TOKEN_MODIFIERS)
+    }
+    absolute: list[tuple[int, int, int, int, int]] = []
+
+    symbol_types = {
+        "class": "class",
+        "method": "method",
+        "routine": "function",
+        "attribute": "property",
+        "constant": "property",
+        "label": "enumMember",
+    }
+
+    def add(node, category: str, modifiers: int = 0) -> None:
+        start = node.start_byte
+        end = node.end_byte
+        if end <= start:
+            return
+        start_row, start_col = node.start_point
+        end_row, end_col = node.end_point
+        start_position = lines.position((start_row, start_col))
+        end_position = lines.position((end_row, end_col))
+        if start_position.line != end_position.line:
+            # LSP semantic tokens are single-line. Multiline comments/strings
+            # are split at line boundaries below.
+            raw = source[start:end].decode("utf-8")
+            pieces = raw.split("\n")
+            byte_offset = start
+            for offset, piece in enumerate(pieces):
+                if piece:
+                    row = start_row + offset
+                    col = start_col if offset == 0 else 0
+                    length = len(piece.encode("utf-16-le")) // 2
+                    absolute.append((row, lines.position((row, col)).character,
+                                     length, token_index[category], modifiers))
+                byte_offset += len(piece.encode("utf-8")) + 1
+            return
+        length = end_position.character - start_position.character
+        if length > 0:
+            absolute.append((start_position.line, start_position.character,
+                             length, token_index[category], modifiers))
+
+    def visit(node) -> None:
+        node_type = node.type.lower()
+        raw = source[node.start_byte:node.end_byte].decode("utf-8", "replace")
+        key = (node.start_byte, node.end_byte)
+
+        symbol = declarations.get(key)
+        if symbol is not None:
+            category = symbol_types.get(symbol.kind, "variable")
+            modifiers = 1 << modifier_index["declaration"]
+            if symbol.kind == "constant":
+                modifiers |= 1 << modifier_index["readonly"]
+            add(node, category, modifiers)
+            return
+
+        reference = references.get(key)
+        if reference is not None:
+            symbol = symbols.get(reference.symbol_id)
+            category = (symbol_types.get(symbol.kind, "variable")
+                        if symbol is not None else "variable")
+            add(node, category)
+            return
+
+        if "comment" in node_type:
+            add(node, "comment")
+            return
+        if node_type in {"string", "string_literal", "quoted_string"}:
+            add(node, "string")
+            return
+        if node_type in {"integer", "number", "numeric_literal", "hex_number",
+                         "binary_number"} or "number" in node_type:
+            add(node, "number")
+            return
+
+        if node.child_count == 0:
+            if node.type == "identifier":
+                parent = node.parent
+                is_call_target = False
+                if parent is not None and parent.type == "postfix_expr":
+                    children = parent.children
+                    is_call_target = any(
+                        child.start_byte == node.start_byte
+                        and child.end_byte == node.end_byte
+                        and index + 1 < len(children)
+                        and children[index + 1].type == "paren_or_args"
+                        for index, child in enumerate(children)
+                    )
+                category = (
+                    "function"
+                    if is_call_target and raw.upper() in builtin_names
+                    else "variable"
+                )
+                add(node, category)
+                return
+            if node.type.isupper() and node.type.replace("_", "").isalnum():
+                add(node, "keyword")
+                return
+            if raw in {"+", "-", "*", "/", "%", "=", "\\", "\\\\",
+                       "<", ">", "<=", ">=", "\\=", "~", "&", "|", "^"}:
+                add(node, "operator")
+            return
+
+        for child in node.children:
+            visit(child)
+
+    visit(tree.root_node)
+    absolute.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    encoded: list[int] = []
+    previous_line = 0
+    previous_character = 0
+    for row, character, length, category, modifiers in absolute:
+        delta_line = row - previous_line
+        delta_character = (character - previous_character
+                           if delta_line == 0 else character)
+        encoded.extend((delta_line, delta_character, length, category, modifiers))
+        previous_line = row
+        previous_character = character
+    return encoded
+
 def definitions_at(
     tree: Tree,
     text: str,
@@ -648,6 +806,189 @@ def references_at(
 
     return out
 
+
+def document_highlights_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> list[types.DocumentHighlight]:
+    """Return same-document highlights for a resolved semantic symbol.
+
+    Declarations are writes; resolved name references are reads. The
+    current semantic resolver deliberately limits this to navigable
+    declarations and references, rather than guessing at variable usage.
+    """
+    symbol = symbol_at(tree, text, point)
+    if symbol is None:
+        return []
+
+    lines = _Lines(text)
+    declaration = symbol.declaration
+    highlights = [types.DocumentHighlight(
+        range=lines.range(
+            declaration.start_point, declaration.end_point
+        ),
+        kind=types.DocumentHighlightKind.Write,
+    )]
+
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
+        source_range = reference.range
+        highlights.append(types.DocumentHighlight(
+            range=lines.range(
+                source_range.start_point, source_range.end_point
+            ),
+            kind=types.DocumentHighlightKind.Read,
+        ))
+
+    highlights.sort(key=lambda item: (
+        item.range.start.line, item.range.start.character,
+        item.range.end.line, item.range.end.character,
+    ))
+    return highlights
+
+
+
+def signature_help_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> types.SignatureHelp | None:
+    """Return signature help for a resolved CALL to a local routine.
+
+    Rexx routine parameters are declared by USE ARG inside the routine
+    body. This intentionally supports only unambiguous, same-document
+    CALL targets; function-style calls and unresolved names are omitted.
+    """
+    row, col = point
+    lines = text.split("\n")
+    if row < 0 or row >= len(lines) or col < 0 or col > len(lines[row]):
+        return None
+
+    byte_col = len(lines[row][:col].encode("utf-8"))
+    byte_end = byte_col
+    if col < len(lines[row]):
+        byte_end += len(lines[row][col].encode("utf-8"))
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col), (row, byte_end)
+    )
+    call_node = node
+    while call_node is not None and call_node.type != "call_instruction":
+        call_node = call_node.parent
+    if call_node is None:
+        return None
+
+    source = text.encode("utf-8")
+    call_text = source[call_node.start_byte:call_node.end_byte].decode("utf-8")
+    match = re.match(
+        r"(?is)^\s*CALL\s+([A-Za-z_!?][A-Za-z0-9_!?]*)(?![A-Za-z0-9_!?])",
+        call_text,
+    )
+    if match is None:
+        return None
+
+    target_start = call_node.start_byte + len(
+        call_text[:match.start(1)].encode("utf-8")
+    )
+    target_end = target_start + len(match.group(1).encode("utf-8"))
+    reference = next((
+        item for item in collect_references(tree, text)
+        if item.role == "routine_call"
+        and item.range.start_byte == target_start
+        and item.range.end_byte == target_end
+        and item.symbol_id is not None
+    ), None)
+    if reference is None:
+        return None
+
+    model = build_semantic_model(tree, text)
+    symbol = next((
+        item for item in model.symbols if item.id == reference.symbol_id
+    ), None)
+    if symbol is None or symbol.kind != "routine":
+        return None
+
+    declaration = next((
+        item for item in tree.root_node.named_children
+        if item.type == "routine_directive"
+        and item.start_byte <= symbol.declaration.start_byte <= item.end_byte
+    ), None)
+    if declaration is None:
+        return None
+
+    # Routine bodies are represented as following top-level siblings.
+    body_end = len(source)
+    for item in tree.root_node.named_children:
+        if item.start_byte <= declaration.end_byte:
+            continue
+        if item.type in {"routine_directive", "class_directive"}:
+            body_end = item.start_byte
+            break
+
+    body = source[declaration.end_byte:body_end].decode("utf-8")
+    use_arg = re.search(r"(?im)^\s*USE\s+ARG\b([^\r\n]*)", body)
+    parameters: list[str] = []
+    if use_arg:
+        # Each comma-delimited argument contributes its leading variable;
+        # defaults and expressions are deliberately not included.
+        for part in use_arg.group(1).split(","):
+            parameter = re.match(r"\s*([A-Za-z_!?][A-Za-z0-9_!?]*)", part)
+            if parameter:
+                parameters.append(parameter.group(1))
+
+    active_offset = (
+        len("\n".join(lines[:row]).encode("utf-8"))
+        + (1 if row else 0)
+        + byte_col
+    )
+    argument_text = source[target_end:active_offset].decode("utf-8", errors="replace")
+    active_parameter = _count_top_level_commas(argument_text)
+    if parameters:
+        active_parameter = min(active_parameter, len(parameters) - 1)
+    else:
+        active_parameter = 0
+
+    signature_label = f"{symbol.name}({', '.join(parameters)})"
+    signature = types.SignatureInformation(
+        label=signature_label,
+        documentation=f"Routine `{symbol.name}` declared in this document.",
+        parameters=[
+            types.ParameterInformation(label=name)
+            for name in parameters
+        ],
+    )
+    return types.SignatureHelp(
+        signatures=[signature],
+        active_signature=0,
+        active_parameter=active_parameter,
+    )
+
+
+def _count_top_level_commas(text: str) -> int:
+    """Count argument separators, ignoring nested expressions and strings."""
+    depth = 0
+    commas = 0
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 1
+                else:
+                    quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif char == "," and depth == 0:
+            commas += 1
+        index += 1
+    return commas
 
 def rename_edits_at(
     tree: Tree,

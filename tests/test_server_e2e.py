@@ -176,6 +176,9 @@ def test_full_session(server, tmp_path):
     assert "completionProvider" in caps
     assert caps.get("hoverProvider")
     assert caps.get("referencesProvider")
+    assert caps.get("documentHighlightProvider")
+    assert caps.get("signatureHelpProvider")
+    assert caps.get("semanticTokensProvider")
     assert caps.get("renameProvider")
     assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
@@ -250,6 +253,37 @@ def test_full_session(server, tmp_path):
     })
     assert result
     assert "CALL" in result["contents"]["value"]
+
+    # Resolved document symbols show their declaration, not just token docs.
+    result = server.request("textDocument/hover", {
+        "textDocument": {"uri": uri},
+        "position": {"line": line_no,
+                     "character": lines[line_no].index("foo") + 1},
+    })
+    assert result
+    assert "**Routine** `FOO`" in result["contents"]["value"]
+    assert "::routine FOO" in result["contents"]["value"]
+
+    # -- document highlights --------------------------------------------
+    result = server.request("textDocument/documentHighlight", {
+        "textDocument": {"uri": uri},
+        "position": {
+            "line": line_no,
+            "character": lines[line_no].index("foo"),
+        },
+    })
+    assert result
+    assert len(result) >= 2
+    assert {item["kind"] for item in result} == {2, 3}
+
+    # -- semantic tokens ------------------------------------------------
+    result = server.request("textDocument/semanticTokens/full", {
+        "textDocument": {"uri": uri},
+    })
+    token_data = result["data"]
+    assert token_data and len(token_data) % 5 == 0
+    legend = caps["semanticTokensProvider"]["legend"]["tokenTypes"]
+    assert "class" in legend and "function" in legend and "keyword" in legend
 
     # -- references -----------------------------------------------------
     result = server.request("textDocument/references", {
@@ -385,6 +419,57 @@ def test_formatting_uses_workspace_keyword_case(
         assert server.proc.wait(timeout=10) == 0
     finally:
         server.close()
+
+
+
+def test_signature_help_for_local_routine_call(server, tmp_path):
+    uri = _uri(tmp_path)
+    source = """\
+::routine sum
+  use arg left, right
+  return left + right
+
+::routine caller
+  call sum 10, 20
+"""
+    initialized = server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": None,
+        "capabilities": {},
+    })
+    signature_provider = initialized["capabilities"].get(
+        "signatureHelpProvider"
+    )
+    assert signature_provider
+    assert signature_provider.get("triggerCharacters") == [","]
+    server.notify("initialized", {})
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", uri)
+
+    result = server.request("textDocument/signatureHelp", {
+        "textDocument": {"uri": uri},
+        "position": {
+            "line": 5,
+            "character": source.splitlines()[5].index("20") + 1,
+        },
+    })
+    assert result
+    assert result["signatures"][0]["label"] == "sum(left, right)"
+    assert result["activeParameter"] == 1
+    assert [p["label"] for p in result["signatures"][0]["parameters"]] == [
+        "left", "right",
+    ]
+
+    server.request("shutdown", {})
+    server.notify("exit", {})
+    assert server.proc.wait(timeout=10) == 0
 
 
 def test_oo_rexx_definition_requests(server, tmp_path):

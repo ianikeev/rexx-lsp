@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
-from rexx_lsp.analysis import references_at, rename_edits_at, symbol_at
+from rexx_lsp.analysis import (
+    document_highlights_at, references_at, rename_edits_at, symbol_at,
+)
+from lsprotocol import types
+
 from rexx_lsp.semantic import collect_references
 
 from conftest import CLIENT_TEXT
@@ -157,3 +161,34 @@ def test_rename_quoted_class_preserves_quotes(parse):
     assert len(edits) == 2
     assert edits[0].new_text == '"Customer"'
     assert edits[1].new_text == "Customer"
+
+
+def test_document_highlights_include_declaration_and_resolved_references(parse):
+    text = (
+        "::routine first\n"
+        "  return 1\n"
+        "::routine second\n"
+        "  return 2\n"
+        "::routine caller\n"
+        "  call first\n"
+        "  call second\n"
+        "  say 'first in string'\n"
+        "  -- first in comment\n"
+    )
+    tree = parse(text)
+
+    highlights = document_highlights_at(tree, text, (5, 7))
+
+    assert len(highlights) == 2
+    assert [item.range.start.line for item in highlights] == [0, 5]
+    assert [item.kind for item in highlights] == [
+        types.DocumentHighlightKind.Write,
+        types.DocumentHighlightKind.Read,
+    ]
+
+
+def test_document_highlights_return_empty_for_unresolved_names(parse):
+    text = "::routine caller\n  call missing\n"
+    tree = parse(text)
+
+    assert document_highlights_at(tree, text, (1, 7)) == []

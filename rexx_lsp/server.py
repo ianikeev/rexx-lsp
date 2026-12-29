@@ -187,7 +187,7 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        items = completion.completions_for(st.text, point)
+        items = completion.completions_for(st.text, point, tree=st.tree)
         return types.CompletionList(is_incomplete=False, items=items)
 
     @server.feature(types.TEXT_DOCUMENT_HOVER)
@@ -195,8 +195,48 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
+        symbol = analysis.symbol_at(st.tree, st.text, point)
+        if symbol is not None:
+            return hover.hover_for_symbol(symbol, st.text)
         word = analysis.word_at(st.text, point)
         return hover.hover_for_word(word)
+
+    @server.feature(
+        types.TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL,
+        types.SemanticTokensLegend(
+            token_types=analysis.SEMANTIC_TOKEN_TYPES,
+            token_modifiers=analysis.SEMANTIC_TOKEN_MODIFIERS,
+        ),
+    )
+    def semantic_tokens_full(
+        ls: LanguageServer, params: types.SemanticTokensParams
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        return types.SemanticTokens(
+            data=analysis.semantic_tokens(st.tree, st.text)
+        )
+
+    @server.feature(
+        types.TEXT_DOCUMENT_SIGNATURE_HELP,
+        types.SignatureHelpOptions(trigger_characters=[","]),
+    )
+    def signature_help(
+        ls: LanguageServer, params: types.SignatureHelpParams
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        return analysis.signature_help_at(st.tree, st.text, point)
+
+    @server.feature(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT)
+    def document_highlights(
+        ls: LanguageServer, params: types.DocumentHighlightParams
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        return analysis.document_highlights_at(st.tree, st.text, point)
 
     @server.feature(types.TEXT_DOCUMENT_REFERENCES)
     def references(ls: LanguageServer, params: types.ReferenceParams):
