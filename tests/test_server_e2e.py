@@ -529,3 +529,64 @@ def test_regina_check_on_save(tmp_path):
                        for d in msg["params"]["diagnostics"])
     finally:
         lsp.close()
+
+
+
+def test_incremental_ranged_changes_and_versions(server, tmp_path):
+    """Ranged edits (including UTF-16 positions) keep tree and source aligned."""
+    uri = _uri(tmp_path)
+    source = "say '😀'\\nsay 'old'\\n"
+
+    server.request("initialize", {
+        "processId": os.getpid(), "rootUri": None, "capabilities": {},
+    })
+    server.notify("initialized", {})
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": uri, "languageId": "rexx", "version": 1,
+            "text": source,
+        }
+    })
+    opened = server.wait_notification("textDocument/publishDiagnostics", uri)
+    assert opened["params"]["version"] == 1
+    assert opened["params"]["diagnostics"] == []
+
+    # The second edit is expressed against the document after the first edit.
+    # The emoji occupies two UTF-16 code units but four UTF-8 bytes.
+    server.notify("textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [
+            {
+                "range": {
+                    "start": {"line": 1, "character": 5},
+                    "end": {"line": 1, "character": 8},
+                },
+                "text": "new",
+            },
+            {
+                "range": {
+                    "start": {"line": 0, "character": 5},
+                    "end": {"line": 0, "character": 7},
+                },
+                "text": "ok",
+            },
+        ],
+    })
+    changed = server.wait_notification("textDocument/publishDiagnostics", uri)
+    assert changed["params"]["version"] == 2
+    assert changed["params"]["diagnostics"] == []
+
+    # Full-document changes remain valid even when incremental sync is used.
+    server.notify("textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 3},
+        "contentChanges": [{"text": "if then\\n"}],
+    })
+    replaced = server.wait_notification(
+        "textDocument/publishDiagnostics", uri
+    )
+    assert replaced["params"]["version"] == 3
+    assert replaced["params"]["diagnostics"]
+
+    server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+    closed = server.wait_notification("textDocument/publishDiagnostics", uri)
+    assert closed["params"]["diagnostics"] == []
