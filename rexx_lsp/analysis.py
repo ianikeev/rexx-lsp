@@ -39,6 +39,33 @@ DEFINABLE: tuple[str, ...] = (
 MAX_SNIPPET = 24
 
 
+_MISSING_TOKEN_LABELS = {
+    "END": "END",
+    "THEN": "THEN",
+    "DO": "DO",
+    "TO": "TO",
+    "BY": "BY",
+    "FOR": "FOR",
+    "WHILE": "WHILE",
+    "UNTIL": "UNTIL",
+    "OTHERWISE": "OTHERWISE",
+    "RPAREN": ")",
+    "LPAREN": "(",
+    "RBRACKET": "]",
+    "LBRACKET": "[",
+    "RBRACE": "}",
+    "LBRACE": "{",
+    ")": ")",
+    "(": "(",
+    "]": "]",
+    "[": "[",
+    "}": "}",
+    "{": "{",
+    ",": ",",
+    ";": ";",
+}
+
+
 # ---------------------------------------------------------------- points
 
 
@@ -84,24 +111,35 @@ class _Lines:
         row = max(0, min(line - 1, len(self.lines) - 1))
         return types.Range(
             start=types.Position(line=row, character=0),
-            end=types.Position(line=row,
-                               character=len(self.lines[row]) if self.lines else 0),
+            end=types.Position(
+                line=row,
+                character=(
+                    _char_col_to_utf16(self.lines[row], len(self.lines[row]))
+                    if self.lines else 0
+                ),
+            ),
         )
 
 
 # ------------------------------------------------------------ diagnostics
 
 
-def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
-    """Turn tree-sitter ERROR/MISSING nodes into LSP diagnostics."""
+def collect_diagnostics(
+    tree: Tree, text: str, *, include_warnings: bool = True
+) -> list[types.Diagnostic]:
+    """Return syntax diagnostics and, optionally, structural warnings."""
     lines = _Lines(text)
     diags: list[types.Diagnostic] = []
 
-    def visit(node: Node) -> None:
+    def visit(node: Node, *, inside_error: bool = False) -> None:
         for child in node.children:
-            if child.type == "ERROR":
+            is_error = child.type == "ERROR"
+
+            if is_error and not inside_error:
                 snippet = _snippet(child, text)
-                message = "syntax error" + (f" near {snippet}" if snippet else "")
+                message = "Unexpected syntax" + (
+                    f" near {snippet}" if snippet else ""
+                )
                 diags.append(types.Diagnostic(
                     range=lines.range(
                         (child.start_point.row, child.start_point.column),
@@ -110,6 +148,7 @@ def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
                     message=message,
                     severity=types.DiagnosticSeverity.Error,
                     source="rexx-lsp",
+                    code="syntax-error",
                 ))
             elif child.is_missing:
                 diags.append(types.Diagnostic(
@@ -117,16 +156,38 @@ def collect_diagnostics(tree: Tree, text: str) -> list[types.Diagnostic]:
                         (child.start_point.row, child.start_point.column),
                         (child.end_point.row, child.end_point.column),
                     ),
-                    message=f"missing '{child.type}'",
+                    message=_missing_token_message(child.type),
                     severity=types.DiagnosticSeverity.Error,
                     source="rexx-lsp",
+                    code="missing-token",
                 ))
-            visit(child)
+
+            visit(child, inside_error=inside_error or is_error)
 
     visit(tree.root_node)
-    diags.extend(_collect_structure_warnings(tree, text))
+    if include_warnings:
+        diags.extend(_collect_structure_warnings(tree, text))
     diags.sort(key=lambda d: (d.range.start.line, d.range.start.character))
     return diags
+
+
+def _missing_token_message(token_type: str) -> str:
+    """Describe a Tree-sitter MISSING node without exposing grammar internals."""
+    if token_type == "identifier":
+        return "Expected an identifier."
+
+    label = _MISSING_TOKEN_LABELS.get(token_type)
+    if label is not None:
+        if label in ("(", ")", "[", "]", "{", "}", ",", ";"):
+            return f"Expected '{label}'."
+        return f"Expected {label}."
+
+    # Uppercase symbols are generally named language tokens. Keep this
+    # fallback readable while avoiding internal lower-case rule names.
+    if token_type.isupper() and token_type.replace("_", "").isalnum():
+        return f"Expected {token_type.replace('_', ' ')}."
+
+    return "Expected a required token."
 
 
 def _snippet(node: Node, text: str) -> str:
@@ -548,6 +609,7 @@ def _collect_structure_warnings(tree: Tree, text: str) -> list[types.Diagnostic]
             message="SELECT without OTHERWISE clause",
             severity=types.DiagnosticSeverity.Warning,
             source="rexx-lsp",
+            code="select-without-otherwise",
         ))
     return warnings
 

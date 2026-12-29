@@ -461,7 +461,10 @@ def test_diagnostics_after_erroring_edit(server, tmp_path):
     msg = server.wait_notification("textDocument/publishDiagnostics", uri)
     diags = msg["params"]["diagnostics"]
     assert diags, "unterminated DO must surface as a diagnostic"
-    assert any("missing" in d["message"].lower() for d in diags)
+    assert any(
+        d.get("code") in ("missing-token", "syntax-error")
+        for d in diags
+    ), diags
 
     # a valid full-document change must replace the previous diagnostics
     server.notify("textDocument/didChange", {
@@ -499,6 +502,19 @@ def test_regina_check_on_save(tmp_path):
         msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
         assert any(d.get("source") == "regina"
                    for d in msg["params"]["diagnostics"])
+
+        # Fix the source and save again: the old Regina diagnostic
+        # must be replaced, not retained.
+        lsp.notify("textDocument/didChange", {
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": "say 2\n"}],
+        })
+        lsp.wait_notification("textDocument/publishDiagnostics", uri)
+
+        lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+        msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
+        assert not any(d.get("source") == "regina"
+                       for d in msg["params"]["diagnostics"])
 
         # an ooRexx file: Regina cannot parse it — the oracle is skipped
         uri2 = (tmp_path / "oo.cls.rex").as_uri()

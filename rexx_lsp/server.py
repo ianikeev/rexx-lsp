@@ -59,6 +59,14 @@ def create_server(
         return st
 
     def publish(ls: LanguageServer, uri: str, diags: list) -> None:
+        diags.sort(key=lambda d: (
+            d.range.start.line,
+            d.range.start.character,
+            d.range.end.line,
+            d.range.end.character,
+            d.source or "",
+            str(d.code or ""),
+        ))
         ls.text_document_publish_diagnostics(
             types.PublishDiagnosticsParams(uri=uri, diagnostics=diags)
         )
