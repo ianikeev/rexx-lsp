@@ -28,11 +28,14 @@ DIAG_SOURCE = "rexx-lsp"
 class _DocState:
     """Parse tree + source snapshot for one open document."""
 
-    __slots__ = ("tree", "text")
+    __slots__ = ("tree", "text", "version")
 
-    def __init__(self, tree: Tree, text: str) -> None:
+    def __init__(
+        self, tree: Tree, text: str, version: int | None = None
+    ) -> None:
         self.tree = tree
         self.text = text
+        self.version = version
 
 
 def create_server(
@@ -54,11 +57,16 @@ def create_server(
         doc = ls.workspace.get_text_document(uri)
         text = doc.source
         tree = parser.parse(text.encode("utf-8"))
-        st = _DocState(tree, text)
+        st = _DocState(tree, text, doc.version)
         state[uri] = st
         return st
 
-    def publish(ls: LanguageServer, uri: str, diags: list) -> None:
+    def publish(
+        ls: LanguageServer,
+        uri: str,
+        diags: list,
+        version: int | None = None,
+    ) -> None:
         diags.sort(key=lambda d: (
             d.range.start.line,
             d.range.start.character,
@@ -68,27 +76,77 @@ def create_server(
             str(d.code or ""),
         ))
         ls.text_document_publish_diagnostics(
-            types.PublishDiagnosticsParams(uri=uri, diagnostics=diags)
+            types.PublishDiagnosticsParams(
+                uri=uri, diagnostics=diags, version=version
+            )
         )
 
     def publish_full(ls: LanguageServer, uri: str, st: _DocState) -> None:
-        publish(ls, uri, analysis.collect_diagnostics(st.tree, st.text))
+        publish(
+            ls, uri, analysis.collect_diagnostics(st.tree, st.text),
+            version=st.version,
+        )
 
     # ----------------------------------------------------- notifications
 
     @server.feature(types.TEXT_DOCUMENT_DID_OPEN)
     def did_open(ls: LanguageServer, params: types.DidOpenTextDocumentParams):
-        publish_full(ls, params.text_document.uri, parse_doc(ls, params.text_document.uri))
+        uri = params.text_document.uri
+        publish_full(ls, uri, parse_doc(ls, uri))
 
     @server.feature(types.TEXT_DOCUMENT_DID_CHANGE)
-    def did_change(ls: LanguageServer,
-                   params: types.DidChangeTextDocumentParams):
-        publish_full(ls, params.text_document.uri, parse_doc(ls, params.text_document.uri))
+    def did_change(
+        ls: LanguageServer,
+        params: types.DidChangeTextDocumentParams,
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri)
+
+        if st is None:
+            st = parse_doc(ls, uri)
+        else:
+            # pygls has already applied these changes to its workspace
+            # document. Apply the same ordered changes to our previous
+            # source snapshot and edit its Tree-sitter tree in parallel.
+            text = st.text
+            tree = st.tree
+
+            try:
+                tree, text = _parse_incrementally(
+                    parser, tree, text, params.content_changes
+                )
+
+                doc = ls.workspace.get_text_document(uri)
+
+                if text != doc.source:
+                    raise ValueError(
+                        "incremental edit result differs from pygls document"
+                    )
+
+                st = _DocState(
+                    tree,
+                    text,
+                    params.text_document.version,
+                )
+                state[uri] = st
+
+            except (AttributeError, IndexError, TypeError, ValueError):
+                # Recover from invalid ranges or synchronization mismatches.
+                logger.warning(
+                    "Falling back to full parse for %s after edit mismatch",
+                    uri,
+                )
+                st = parse_doc(ls, uri)
+
+        publish_full(ls, uri, st)
 
     @server.feature(types.TEXT_DOCUMENT_DID_SAVE)
     def did_save(ls: LanguageServer, params: types.DidSaveTextDocumentParams):
         uri = params.text_document.uri
-        st = parse_doc(ls, uri)
+        st = state.get(uri)
+        doc = ls.workspace.get_text_document(uri)
+        if st is None or st.text != doc.source:
+            st = parse_doc(ls, uri)
         diags = analysis.collect_diagnostics(st.tree, st.text)
         if regina_check:
             interpreter_diags = regina.run_check(st.text, regina_path)
@@ -99,7 +157,7 @@ def create_server(
                     severity=types.DiagnosticSeverity.Error,
                     source="regina",
                 ))
-        publish(ls, uri, diags)
+        publish(ls, uri, diags, version=st.version)
 
     @server.feature(types.TEXT_DOCUMENT_DID_CLOSE)
     def did_close(ls: LanguageServer,
@@ -234,6 +292,62 @@ def create_server(
     return server
 
 
+def _edit_tree(tree: Tree, text: str, change) -> tuple[Tree, str]:
+    """Apply one LSP content change to a source snapshot and its tree.
+
+    LSP positions are UTF-16 code units; Tree-sitter offsets and columns
+    are UTF-8 bytes. Changes in one notification are applied sequentially.
+    """
+    edit_range = change.range
+    if edit_range is None:
+        start = 0
+        end = len(text)
+    else:
+        start = _offset_from_position(text, edit_range.start)
+        end = _offset_from_position(text, edit_range.end)
+        if end < start:
+            raise ValueError("LSP change range ends before it starts")
+
+    replacement = change.text
+    updated = text[:start] + replacement + text[end:]
+
+    start_byte = len(text[:start].encode("utf-8"))
+    old_end_byte = len(text[:end].encode("utf-8"))
+    new_end_byte = start_byte + len(replacement.encode("utf-8"))
+
+    start_point = _point_at_offset(text, start)
+    old_end_point = _point_at_offset(text, end)
+    new_end_point = _point_at_offset(updated, start + len(replacement))
+
+    tree.edit(
+        start_byte=start_byte,
+        old_end_byte=old_end_byte,
+        new_end_byte=new_end_byte,
+        start_point=start_point,
+        old_end_point=old_end_point,
+        new_end_point=new_end_point,
+    )
+    return tree, updated
+
+
+def _offset_from_position(text: str, position: types.Position) -> int:
+    """Convert an LSP UTF-16 position to a Python string offset."""
+    lines = text.split("\n")
+    row = min(max(0, position.line), len(lines) - 1)
+    line = lines[row]
+    body = line[:-1] if line.endswith("\r") else line
+    column = _utf16_to_char(body, position.character)
+    return sum(len(part) + 1 for part in lines[:row]) + column
+
+
+def _point_at_offset(text: str, offset: int) -> tuple[int, int]:
+    """Return a Tree-sitter (row, byte-column) for a Python offset."""
+    prefix = text[:offset]
+    row = prefix.count("\n")
+    column = len(prefix.rsplit("\n", 1)[-1].encode("utf-8"))
+    return row, column
+
+
 def _point_from_position(
     text: str,
     ls: LanguageServer,
@@ -250,9 +364,10 @@ def _point_from_position(
 def _utf16_to_char(line: str, units: int) -> int:
     n = 0
     for index, ch in enumerate(line):
-        if n >= units:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if n + width > units:
             return index
-        n += 2 if ord(ch) > 0xFFFF else 1
+        n += width
     return len(line)
 
 
@@ -264,3 +379,12 @@ def _full_range(text: str) -> types.Range:
         start=types.Position(line=0, character=0),
         end=types.Position(line=last_line, character=last_char),
     )
+
+
+def _parse_incrementally(parser, tree, text, changes):
+    """Apply ordered edits and parse using the previous Tree-sitter tree."""
+    for change in changes:
+        tree, text = _edit_tree(tree, text, change)
+
+    tree = parser.parse(text.encode("utf-8"), tree)
+    return tree, text
