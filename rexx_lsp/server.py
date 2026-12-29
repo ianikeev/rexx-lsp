@@ -195,6 +195,9 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
+        symbol = analysis.symbol_at(st.tree, st.text, point)
+        if symbol is not None:
+            return hover.hover_for_symbol(symbol, st.text)
         word = analysis.word_at(st.text, point)
         return hover.hover_for_word(word)
 

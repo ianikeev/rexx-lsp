@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from lsprotocol import types
 
+from .semantic import Symbol
+
 _DOCS: dict[str, str] = {
     "::CLASS": "Declare an ooRexx class package element.",
     "::METHOD": "Declare a class method (instance/class behavior entry).",
@@ -59,5 +61,25 @@ def hover_for_word(word: str) -> types.Hover | None:
         contents=types.MarkupContent(
             kind=types.MarkupKind.Markdown,
             value=f"**{up}**\n\n{text}",
+        )
+    )
+
+
+def hover_for_symbol(symbol: Symbol, source: str) -> types.Hover:
+    """Return document-aware hover for a resolved declaration or reference."""
+    kind = symbol.kind.capitalize()
+    lines = source.splitlines()
+    row = symbol.declaration.start_point[0]
+    declaration = lines[row].strip() if 0 <= row < len(lines) else symbol.name
+
+    value = (
+        f"**{kind}** \u0060{symbol.name}\u0060\n\n"
+        "Declared in this document:\n\n"
+        f"```rexx\n{declaration}\n```"
+    )
+    return types.Hover(
+        contents=types.MarkupContent(
+            kind=types.MarkupKind.Markdown,
+            value=value,
         )
     )

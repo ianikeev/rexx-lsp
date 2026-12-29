@@ -251,6 +251,16 @@ def test_full_session(server, tmp_path):
     assert result
     assert "CALL" in result["contents"]["value"]
 
+    # Resolved document symbols show their declaration, not just token docs.
+    result = server.request("textDocument/hover", {
+        "textDocument": {"uri": uri},
+        "position": {"line": line_no,
+                     "character": lines[line_no].index("foo") + 1},
+    })
+    assert result
+    assert "**Routine** `FOO`" in result["contents"]["value"]
+    assert "::routine FOO" in result["contents"]["value"]
+
     # -- references -----------------------------------------------------
     result = server.request("textDocument/references", {
         "textDocument": {"uri": uri},
