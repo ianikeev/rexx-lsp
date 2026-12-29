@@ -1,0 +1,266 @@
+--- a/README.md
++++ b/README.md
+@@ -11,6 +11,7 @@
+ - `textDocument/completion` (ooRexx-first directives/options + keywords + built-ins)
+ - `textDocument/hover` (docs for directives/keywords/common built-ins)
+ - `textDocument/signatureHelp` (parameters for resolved same-document `CALL` routines)
++- `textDocument/semanticTokens` (syntax and document-resolved symbol highlighting)
+ - `textDocument/references` (same-file symbol references)
+ - `textDocument/rename` (safe same-file rename for known symbols)
+ - `textDocument/formatting` (conservative indentation formatter)
+--- a/rexx_lsp/analysis.py
++++ b/rexx_lsp/analysis.py
+@@ -459,6 +459,148 @@
+     return None
+ 
+ 
++
++# ------------------------------------------------------ semantic tokens
++
++SEMANTIC_TOKEN_TYPES = [
++    "class", "method", "function", "property", "enumMember",
++    "variable", "keyword", "string", "number", "comment", "operator",
++]
++SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly"]
++
++
++def semantic_tokens(tree: Tree, text: str) -> list[int]:
++    """Return full-document semantic tokens in LSP's delta-encoded form.
++
++    Syntax categories come from Tree-sitter leaves; document-local symbol
++    identity refines declarations and resolved references. Unknown identifiers
++    remain variables rather than being assigned speculative types.
++    """
++    source = text.encode("utf-8")
++    lines = _Lines(text)
++    model = build_semantic_model(tree, text)
++    symbols = {symbol.id: symbol for symbol in model.symbols}
++
++    declarations = {
++        (symbol.declaration.start_byte, symbol.declaration.end_byte): symbol
++        for symbol in model.symbols
++    }
++    references = {
++        (reference.range.start_byte, reference.range.end_byte): reference
++        for reference in collect_references(tree, text)
++        if reference.symbol_id is not None
++    }
++
++    from .completion import BUILTINS
++
++    builtin_names = {name.upper() for name in BUILTINS}
++    token_index = {name: index for index, name in enumerate(SEMANTIC_TOKEN_TYPES)}
++    modifier_index = {
++        name: index for index, name in enumerate(SEMANTIC_TOKEN_MODIFIERS)
++    }
++    absolute: list[tuple[int, int, int, int, int]] = []
++
++    symbol_types = {
++        "class": "class",
++        "method": "method",
++        "routine": "function",
++        "attribute": "property",
++        "constant": "property",
++        "label": "enumMember",
++    }
++
++    def add(node, category: str, modifiers: int = 0) -> None:
++        start = node.start_byte
++        end = node.end_byte
++        if end <= start:
++            return
++        start_row, start_col = node.start_point
++        end_row, end_col = node.end_point
++        start_position = lines.position((start_row, start_col))
++        end_position = lines.position((end_row, end_col))
++        if start_position.line != end_position.line:
++            # LSP semantic tokens are single-line. Multiline comments/strings
++            # are split at line boundaries below.
++            raw = source[start:end].decode("utf-8")
++            pieces = raw.split("\n")
++            byte_offset = start
++            for offset, piece in enumerate(pieces):
++                if piece:
++                    row = start_row + offset
++                    col = start_col if offset == 0 else 0
++                    length = len(piece.encode("utf-16-le")) // 2
++                    absolute.append((row, lines.position((row, col)).character,
++                                     length, token_index[category], modifiers))
++                byte_offset += len(piece.encode("utf-8")) + 1
++            return
++        length = end_position.character - start_position.character
++        if length > 0:
++            absolute.append((start_position.line, start_position.character,
++                             length, token_index[category], modifiers))
++
++    def visit(node) -> None:
++        node_type = node.type.lower()
++        raw = source[node.start_byte:node.end_byte].decode("utf-8", "replace")
++        key = (node.start_byte, node.end_byte)
++
++        symbol = declarations.get(key)
++        if symbol is not None:
++            category = symbol_types.get(symbol.kind, "variable")
++            modifiers = 1 << modifier_index["declaration"]
++            if symbol.kind == "constant":
++                modifiers |= 1 << modifier_index["readonly"]
++            add(node, category, modifiers)
++            return
++
++        reference = references.get(key)
++        if reference is not None:
++            symbol = symbols.get(reference.symbol_id)
++            category = (symbol_types.get(symbol.kind, "variable")
++                        if symbol is not None else "variable")
++            add(node, category)
++            return
++
++        if "comment" in node_type:
++            add(node, "comment")
++            return
++        if node_type in {"string", "string_literal", "quoted_string"}:
++            add(node, "string")
++            return
++        if node_type in {"integer", "number", "numeric_literal", "hex_number",
++                         "binary_number"} or "number" in node_type:
++            add(node, "number")
++            return
++
++        if node.child_count == 0:
++            if node.type == "identifier":
++                add(node, "function" if raw.upper() in builtin_names else "variable")
++                return
++            if node.type.isupper() and node.type.replace("_", "").isalnum():
++                add(node, "keyword")
++                return
++            if raw in {"+", "-", "*", "/", "%", "=", "\\", "\\\\",
++                       "<", ">", "<=", ">=", "\\=", "~", "&", "|", "^"}:
++                add(node, "operator")
++            return
++
++        for child in node.children:
++            visit(child)
++
++    visit(tree.root_node)
++    absolute.sort(key=lambda item: (item[0], item[1], item[2]))
++
++    encoded: list[int] = []
++    previous_line = 0
++    previous_character = 0
++    for row, character, length, category, modifiers in absolute:
++        delta_line = row - previous_line
++        delta_character = (character - previous_character
++                           if delta_line == 0 else character)
++        encoded.extend((delta_line, delta_character, length, category, modifiers))
++        previous_line = row
++        previous_character = character
++    return encoded
++
+ def definitions_at(
+     tree: Tree,
+     text: str,
+--- a/rexx_lsp/server.py
++++ b/rexx_lsp/server.py
+@@ -202,6 +202,25 @@
+         return hover.hover_for_word(word)
+ 
+     @server.feature(
++        types.TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL,
++        types.SemanticTokensOptions(
++            legend=types.SemanticTokensLegend(
++                token_types=analysis.SEMANTIC_TOKEN_TYPES,
++                token_modifiers=analysis.SEMANTIC_TOKEN_MODIFIERS,
++            ),
++            full=True,
++        ),
++    )
++    def semantic_tokens_full(
++        ls: LanguageServer, params: types.SemanticTokensParams
++    ):
++        uri = params.text_document.uri
++        st = state.get(uri) or parse_doc(ls, uri)
++        return types.SemanticTokens(
++            data=analysis.semantic_tokens(st.tree, st.text)
++        )
++
++    @server.feature(
+         types.TEXT_DOCUMENT_SIGNATURE_HELP,
+         types.SignatureHelpOptions(trigger_characters=[","]),
+     )
+--- /dev/null
++++ b/tests/test_semantic_tokens.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++
++from rexx_lsp import analysis
++
++
++def _decode(data):
++    result = []
++    line = character = 0
++    for index in range(0, len(data), 5):
++        delta_line, delta_character, length, token_type, modifiers = data[index:index + 5]
++        line += delta_line
++        character = character + delta_character if delta_line == 0 else delta_character
++        result.append((line, character, length, token_type, modifiers))
++    return result
++
++
++def test_semantic_tokens_classify_document_symbols_and_syntax(parse):
++    source = (
++        "::routine helper\n"
++        "  use arg value\n"
++        "  /* note */\n"
++        "  say length(value) 'hello'\n"
++        "  return value + 42\n"
++    )
++    tree = parse(source)
++    data = analysis.semantic_tokens(tree, source)
++    tokens = _decode(data)
++    names = analysis.SEMANTIC_TOKEN_TYPES
++    by_name = {name: index for index, name in enumerate(names)}
++
++    assert data and len(data) % 5 == 0
++    assert any(token[3] == by_name["function"] and token[4] & 1 for token in tokens)
++    assert sum(token[3] == by_name["function"] for token in tokens) >= 2
++    assert any(token[3] == by_name["keyword"] for token in tokens)
++    assert any(token[3] == by_name["string"] for token in tokens)
++    assert any(token[3] == by_name["number"] for token in tokens)
++    assert any(token[3] == by_name["comment"] for token in tokens)
++    assert any(token[3] == by_name["variable"] for token in tokens)
++
++
++def test_semantic_tokens_are_sorted_and_delta_encoded(parse):
++    source = "say 'x'\nreturn 10\n"
++    data = analysis.semantic_tokens(parse(source), source)
++    tokens = _decode(data)
++
++    assert len(data) % 5 == 0
++    assert tokens == sorted(tokens, key=lambda token: (token[0], token[1], token[2]))
++    assert all(token[2] > 0 for token in tokens)
+--- a/tests/test_server_e2e.py
++++ b/tests/test_server_e2e.py
+@@ -178,6 +178,7 @@
+     assert caps.get("referencesProvider")
+     assert caps.get("documentHighlightProvider")
+     assert caps.get("signatureHelpProvider")
++    assert caps.get("semanticTokensProvider")
+     assert caps.get("renameProvider")
+     assert caps.get("documentFormattingProvider")
+     server.notify("initialized", {})
+@@ -274,6 +275,15 @@
+     assert result
+     assert len(result) >= 2
+     assert {item["kind"] for item in result} == {2, 3}
++
++    # -- semantic tokens ------------------------------------------------
++    result = server.request("textDocument/semanticTokens/full", {
++        "textDocument": {"uri": uri},
++    })
++    token_data = result["data"]
++    assert token_data and len(token_data) % 5 == 0
++    legend = caps["semanticTokensProvider"]["legend"]["tokenTypes"]
++    assert "class" in legend and "function" in legend and "keyword" in legend
+ 
+     # -- references -----------------------------------------------------
+     result = server.request("textDocument/references", {
