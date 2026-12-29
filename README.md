@@ -11,6 +11,7 @@ Language server for **Rexx** and **ooRexx**, intended for Eglot (and other LSP c
 - `textDocument/completion` (ooRexx-first directives/options + keywords + built-ins)
 - `textDocument/hover` (docs for directives/keywords/common built-ins)
 - `textDocument/signatureHelp` (parameters for resolved same-document `CALL` routines)
+- `textDocument/semanticTokens` (syntax and document-resolved symbol highlighting)
 - `textDocument/references` (same-file symbol references)
 - `textDocument/rename` (safe same-file rename for known symbols)
 - `textDocument/formatting` (conservative indentation formatter)

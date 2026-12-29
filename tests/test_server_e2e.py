@@ -178,6 +178,7 @@ def test_full_session(server, tmp_path):
     assert caps.get("referencesProvider")
     assert caps.get("documentHighlightProvider")
     assert caps.get("signatureHelpProvider")
+    assert caps.get("semanticTokensProvider")
     assert caps.get("renameProvider")
     assert caps.get("documentFormattingProvider")
     server.notify("initialized", {})
@@ -274,6 +275,15 @@ def test_full_session(server, tmp_path):
     assert result
     assert len(result) >= 2
     assert {item["kind"] for item in result} == {2, 3}
+
+    # -- semantic tokens ------------------------------------------------
+    result = server.request("textDocument/semanticTokens/full", {
+        "textDocument": {"uri": uri},
+    })
+    token_data = result["data"]
+    assert token_data and len(token_data) % 5 == 0
+    legend = caps["semanticTokensProvider"]["legend"]["tokenTypes"]
+    assert "class" in legend and "function" in legend and "keyword" in legend
 
     # -- references -----------------------------------------------------
     result = server.request("textDocument/references", {

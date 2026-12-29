@@ -459,6 +459,164 @@ def symbol_at(
     return None
 
 
+
+# ------------------------------------------------------ semantic tokens
+
+SEMANTIC_TOKEN_TYPES = [
+    "class", "method", "function", "property", "enumMember",
+    "variable", "keyword", "string", "number", "comment", "operator",
+]
+SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly"]
+
+
+def semantic_tokens(tree: Tree, text: str) -> list[int]:
+    """Return full-document semantic tokens in LSP's delta-encoded form.
+
+    Syntax categories come from Tree-sitter leaves; document-local symbol
+    identity refines declarations and resolved references. Unknown identifiers
+    remain variables rather than being assigned speculative types.
+    """
+    source = text.encode("utf-8")
+    lines = _Lines(text)
+    model = build_semantic_model(tree, text)
+    symbols = {symbol.id: symbol for symbol in model.symbols}
+
+    declarations = {
+        (symbol.declaration.start_byte, symbol.declaration.end_byte): symbol
+        for symbol in model.symbols
+    }
+    references = {
+        (reference.range.start_byte, reference.range.end_byte): reference
+        for reference in collect_references(tree, text)
+        if reference.symbol_id is not None
+    }
+
+    from .completion import BUILTINS
+
+    builtin_names = {name.upper() for name in BUILTINS}
+    token_index = {name: index for index, name in enumerate(SEMANTIC_TOKEN_TYPES)}
+    modifier_index = {
+        name: index for index, name in enumerate(SEMANTIC_TOKEN_MODIFIERS)
+    }
+    absolute: list[tuple[int, int, int, int, int]] = []
+
+    symbol_types = {
+        "class": "class",
+        "method": "method",
+        "routine": "function",
+        "attribute": "property",
+        "constant": "property",
+        "label": "enumMember",
+    }
+
+    def add(node, category: str, modifiers: int = 0) -> None:
+        start = node.start_byte
+        end = node.end_byte
+        if end <= start:
+            return
+        start_row, start_col = node.start_point
+        end_row, end_col = node.end_point
+        start_position = lines.position((start_row, start_col))
+        end_position = lines.position((end_row, end_col))
+        if start_position.line != end_position.line:
+            # LSP semantic tokens are single-line. Multiline comments/strings
+            # are split at line boundaries below.
+            raw = source[start:end].decode("utf-8")
+            pieces = raw.split("\n")
+            byte_offset = start
+            for offset, piece in enumerate(pieces):
+                if piece:
+                    row = start_row + offset
+                    col = start_col if offset == 0 else 0
+                    length = len(piece.encode("utf-16-le")) // 2
+                    absolute.append((row, lines.position((row, col)).character,
+                                     length, token_index[category], modifiers))
+                byte_offset += len(piece.encode("utf-8")) + 1
+            return
+        length = end_position.character - start_position.character
+        if length > 0:
+            absolute.append((start_position.line, start_position.character,
+                             length, token_index[category], modifiers))
+
+    def visit(node) -> None:
+        node_type = node.type.lower()
+        raw = source[node.start_byte:node.end_byte].decode("utf-8", "replace")
+        key = (node.start_byte, node.end_byte)
+
+        symbol = declarations.get(key)
+        if symbol is not None:
+            category = symbol_types.get(symbol.kind, "variable")
+            modifiers = 1 << modifier_index["declaration"]
+            if symbol.kind == "constant":
+                modifiers |= 1 << modifier_index["readonly"]
+            add(node, category, modifiers)
+            return
+
+        reference = references.get(key)
+        if reference is not None:
+            symbol = symbols.get(reference.symbol_id)
+            category = (symbol_types.get(symbol.kind, "variable")
+                        if symbol is not None else "variable")
+            add(node, category)
+            return
+
+        if "comment" in node_type:
+            add(node, "comment")
+            return
+        if node_type in {"string", "string_literal", "quoted_string"}:
+            add(node, "string")
+            return
+        if node_type in {"integer", "number", "numeric_literal", "hex_number",
+                         "binary_number"} or "number" in node_type:
+            add(node, "number")
+            return
+
+        if node.child_count == 0:
+            if node.type == "identifier":
+                parent = node.parent
+                is_call_target = False
+                if parent is not None and parent.type == "postfix_expr":
+                    children = parent.children
+                    is_call_target = any(
+                        child.start_byte == node.start_byte
+                        and child.end_byte == node.end_byte
+                        and index + 1 < len(children)
+                        and children[index + 1].type == "paren_or_args"
+                        for index, child in enumerate(children)
+                    )
+                category = (
+                    "function"
+                    if is_call_target and raw.upper() in builtin_names
+                    else "variable"
+                )
+                add(node, category)
+                return
+            if node.type.isupper() and node.type.replace("_", "").isalnum():
+                add(node, "keyword")
+                return
+            if raw in {"+", "-", "*", "/", "%", "=", "\\", "\\\\",
+                       "<", ">", "<=", ">=", "\\=", "~", "&", "|", "^"}:
+                add(node, "operator")
+            return
+
+        for child in node.children:
+            visit(child)
+
+    visit(tree.root_node)
+    absolute.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    encoded: list[int] = []
+    previous_line = 0
+    previous_character = 0
+    for row, character, length, category, modifiers in absolute:
+        delta_line = row - previous_line
+        delta_character = (character - previous_character
+                           if delta_line == 0 else character)
+        encoded.extend((delta_line, delta_character, length, category, modifiers))
+        previous_line = row
+        previous_character = character
+    return encoded
+
 def definitions_at(
     tree: Tree,
     text: str,
