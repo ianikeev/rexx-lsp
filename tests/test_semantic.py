@@ -9,7 +9,10 @@ from rexx_lsp.semantic import (
     SemanticModel,
     SourceRange,
     Symbol,
+    build_semantic_model,
 )
+
+from conftest import OO_SAMPLE
 
 
 def test_symbol_identity_is_independent_of_name():
@@ -210,3 +213,87 @@ def test_model_rejects_duplicate_symbol_ids():
                 ),
             ),
         )
+
+
+def test_build_semantic_model_collects_declarations(parse):
+    model = build_semantic_model(parse(OO_SAMPLE), OO_SAMPLE)
+
+    assert [
+        (symbol.name, symbol.kind)
+        for symbol in model.symbols
+    ] == [
+        ("Account", "class"),
+        ("init", "method"),
+        ("deposit", "method"),
+        ("balance", "attribute"),
+        ("limit", "constant"),
+        ("helper", "routine"),
+        ("FOO", "routine"),
+        ("outer", "label"),
+    ]
+
+
+def test_build_semantic_model_assigns_class_members(parse):
+    model = build_semantic_model(parse(OO_SAMPLE), OO_SAMPLE)
+
+    account = next(s for s in model.symbols if s.name == "Account")
+    class_scope = next(
+        s for s in model.scopes
+        if s.owner_symbol_id == account.id
+    )
+
+    members = [
+        next(s for s in model.symbols if s.id == symbol_id)
+        for symbol_id in class_scope.symbol_ids
+    ]
+
+    assert [(s.name, s.kind) for s in members] == [
+        ("init", "method"),
+        ("deposit", "method"),
+        ("balance", "attribute"),
+        ("limit", "constant"),
+    ]
+
+
+def test_build_semantic_model_keeps_routines_at_document_scope(parse):
+    model = build_semantic_model(parse(OO_SAMPLE), OO_SAMPLE)
+
+    root = next(s for s in model.scopes if s.id == model.root_scope_id)
+    root_symbols = {
+        s.id: s for s in model.symbols
+        if s.id in root.symbol_ids
+    }
+
+    assert ("Account", "class") in {
+        (s.name, s.kind) for s in root_symbols.values()
+    }
+    assert ("helper", "routine") in {
+        (s.name, s.kind) for s in root_symbols.values()
+    }
+    assert ("FOO", "routine") in {
+        (s.name, s.kind) for s in root_symbols.values()
+    }
+
+
+def test_build_semantic_model_assigns_label_to_routine_scope(parse):
+    model = build_semantic_model(parse(OO_SAMPLE), OO_SAMPLE)
+
+    label = next(s for s in model.symbols if s.name == "outer")
+    routine = next(s for s in model.symbols if s.name == "FOO")
+    routine_scope = next(
+        s for s in model.scopes
+        if s.owner_symbol_id == routine.id
+    )
+
+    assert label.scope_id == routine_scope.id
+    assert label.id in routine_scope.symbol_ids
+
+
+def test_build_semantic_model_uses_name_token_range(parse):
+    model = build_semantic_model(parse(OO_SAMPLE), OO_SAMPLE)
+
+    account = next(s for s in model.symbols if s.name == "Account")
+
+    assert OO_SAMPLE[
+        account.declaration.start_byte:account.declaration.end_byte
+    ] == '"Account"'

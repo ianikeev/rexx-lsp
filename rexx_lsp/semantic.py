@@ -2,14 +2,15 @@
 """
 Semantic model for Rexx and ooRexx documents.
 
-This module defines the data structures used to represent declarations,
-scopes, and references. It does not perform parsing or name resolution.
+This module defines declarations, scopes, and references, and builds
+the initial semantic model from a Tree-sitter syntax tree.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from tree_sitter import Tree
 
 type SymbolId = str
 type ScopeId = str
@@ -168,3 +169,178 @@ class SemanticModel:
                     )
 
                 current = scopes[current.parent_id]
+
+
+# Tree-sitter declaration node -> semantic symbol kind.
+_DECLARATION_KINDS = {
+    "class_directive": "class",
+    "method_directive": "method",
+    "routine_directive": "routine",
+    "attribute_directive": "attribute",
+    "constant_directive": "constant",
+    "label": "label",
+}
+
+
+def _source_range(node) -> SourceRange:
+    return SourceRange(
+        start_byte=node.start_byte,
+        end_byte=node.end_byte,
+        start_point=(node.start_point.row, node.start_point.column),
+        end_point=(node.end_point.row, node.end_point.column),
+    )
+
+
+def _declaration_name(node, text: str) -> tuple[str, SourceRange] | None:
+    """Return a declaration's name and the name's source range."""
+    name_node = node.child_by_field_name("name")
+    if name_node is None:
+        return None
+
+    name = text[name_node.start_byte:name_node.end_byte]
+
+    # Match analysis._directive_name(): string directive names are
+    # represented with their surrounding quotes in the syntax tree.
+    if (
+        name_node.type == "string"
+        and len(name) >= 2
+        and name[0] == name[-1]
+        and name[0] in "'\""
+    ):
+        name = name[1:-1]
+
+    if not name:
+        return None
+
+    return name, _source_range(name_node)
+
+
+def build_semantic_model(tree: Tree, text: str) -> SemanticModel:
+    """Build the initial declaration and scope model for a document.
+
+    The grammar represents ooRexx directives and labels as top-level
+    named nodes. Their semantic ownership is reconstructed from their
+    order, following the existing document-symbol outline rules.
+    """
+    symbols: list[Symbol] = []
+    scopes: list[Scope] = []
+
+    # Mutable scope records are used while collecting memberships.
+    scope_records: dict[ScopeId, dict] = {}
+
+    def add_scope(
+        scope_id: ScopeId,
+        kind: str,
+        parent_id: ScopeId | None = None,
+        owner_symbol_id: SymbolId | None = None,
+    ) -> None:
+        scope_records[scope_id] = {
+            "kind": kind,
+            "parent_id": parent_id,
+            "owner_symbol_id": owner_symbol_id,
+            "symbol_ids": [],
+        }
+
+    def add_symbol(
+        node,
+        kind: str,
+        scope_id: ScopeId,
+    ) -> Symbol | None:
+        declaration = _declaration_name(node, text)
+        if declaration is None:
+            return None
+
+        name, name_range = declaration
+        symbol_id = f"symbol:{kind}:{node.start_byte}"
+
+        symbol = Symbol(
+            id=symbol_id,
+            name=name,
+            kind=kind,
+            declaration=name_range,
+            scope_id=scope_id,
+        )
+        symbols.append(symbol)
+        scope_records[scope_id]["symbol_ids"].append(symbol_id)
+        return symbol
+
+    root_scope_id = "scope:document"
+    add_scope(root_scope_id, "document")
+
+    current_class_scope: ScopeId | None = None
+    current_body_scope: ScopeId | None = None
+
+    for node in tree.root_node.named_children:
+        kind = _DECLARATION_KINDS.get(node.type)
+        if kind is None:
+            continue
+
+        if kind == "class":
+            symbol = add_symbol(node, kind, root_scope_id)
+            if symbol is None:
+                continue
+
+            current_class_scope = f"scope:class:{node.start_byte}"
+            add_scope(
+                current_class_scope,
+                "class",
+                parent_id=root_scope_id,
+                owner_symbol_id=symbol.id,
+            )
+            current_body_scope = None
+
+        elif kind == "method":
+            parent_scope = current_class_scope or root_scope_id
+            symbol = add_symbol(node, kind, parent_scope)
+            if symbol is None:
+                continue
+
+            current_body_scope = f"scope:method:{node.start_byte}"
+            add_scope(
+                current_body_scope,
+                "method",
+                parent_id=parent_scope,
+                owner_symbol_id=symbol.id,
+            )
+
+        elif kind == "routine":
+            symbol = add_symbol(node, kind, root_scope_id)
+            if symbol is None:
+                continue
+
+            current_body_scope = f"scope:routine:{node.start_byte}"
+            add_scope(
+                current_body_scope,
+                "routine",
+                parent_id=root_scope_id,
+                owner_symbol_id=symbol.id,
+            )
+
+        elif kind in ("attribute", "constant"):
+            parent_scope = current_class_scope or root_scope_id
+            add_symbol(node, kind, parent_scope)
+
+        else:  # label
+            parent_scope = (
+                current_body_scope
+                or current_class_scope
+                or root_scope_id
+            )
+            add_symbol(node, kind, parent_scope)
+
+    for scope_id, record in scope_records.items():
+        scopes.append(
+            Scope(
+                id=scope_id,
+                kind=record["kind"],
+                parent_id=record["parent_id"],
+                owner_symbol_id=record["owner_symbol_id"],
+                symbol_ids=tuple(record["symbol_ids"]),
+            )
+        )
+
+    return SemanticModel(
+        root_scope_id=root_scope_id,
+        symbols=tuple(symbols),
+        scopes=tuple(scopes),
+    )
