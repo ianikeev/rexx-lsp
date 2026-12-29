@@ -691,6 +691,147 @@ def document_highlights_at(
     return highlights
 
 
+
+def signature_help_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> types.SignatureHelp | None:
+    """Return signature help for a resolved CALL to a local routine.
+
+    Rexx routine parameters are declared by USE ARG inside the routine
+    body. This intentionally supports only unambiguous, same-document
+    CALL targets; function-style calls and unresolved names are omitted.
+    """
+    row, col = point
+    lines = text.split("\n")
+    if row < 0 or row >= len(lines) or col < 0 or col > len(lines[row]):
+        return None
+
+    byte_col = len(lines[row][:col].encode("utf-8"))
+    byte_end = byte_col
+    if col < len(lines[row]):
+        byte_end += len(lines[row][col].encode("utf-8"))
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col), (row, byte_end)
+    )
+    call_node = node
+    while call_node is not None and call_node.type != "call_instruction":
+        call_node = call_node.parent
+    if call_node is None:
+        return None
+
+    source = text.encode("utf-8")
+    call_text = source[call_node.start_byte:call_node.end_byte].decode("utf-8")
+    match = re.match(
+        r"(?is)^\s*CALL\s+([A-Za-z_!?][A-Za-z0-9_!?]*)\b",
+        call_text,
+    )
+    if match is None:
+        return None
+
+    target_start = call_node.start_byte + len(
+        call_text[:match.start(1)].encode("utf-8")
+    )
+    target_end = target_start + len(match.group(1).encode("utf-8"))
+    reference = next((
+        item for item in collect_references(tree, text)
+        if item.role == "routine_call"
+        and item.range.start_byte == target_start
+        and item.range.end_byte == target_end
+        and item.symbol_id is not None
+    ), None)
+    if reference is None:
+        return None
+
+    model = build_semantic_model(tree, text)
+    symbol = next((
+        item for item in model.symbols if item.id == reference.symbol_id
+    ), None)
+    if symbol is None or symbol.kind != "routine":
+        return None
+
+    declaration = next((
+        item for item in tree.root_node.named_children
+        if item.type == "routine_directive"
+        and item.start_byte <= symbol.declaration.start_byte <= item.end_byte
+    ), None)
+    if declaration is None:
+        return None
+
+    # Routine bodies are represented as following top-level siblings.
+    body_end = len(source)
+    for item in tree.root_node.named_children:
+        if item.start_byte <= declaration.end_byte:
+            continue
+        if item.type in {"routine_directive", "class_directive"}:
+            body_end = item.start_byte
+            break
+
+    body = source[declaration.end_byte:body_end].decode("utf-8")
+    use_arg = re.search(r"(?im)^\s*USE\s+ARG\b([^\r\n]*)", body)
+    parameters: list[str] = []
+    if use_arg:
+        # Each comma-delimited argument contributes its leading variable;
+        # defaults and expressions are deliberately not included.
+        for part in use_arg.group(1).split(","):
+            parameter = re.match(r"\s*([A-Za-z_!?][A-Za-z0-9_!?]*)", part)
+            if parameter:
+                parameters.append(parameter.group(1))
+
+    active_offset = (
+        len("\n".join(lines[:row]).encode("utf-8"))
+        + (1 if row else 0)
+        + byte_col
+    )
+    argument_text = source[target_end:active_offset].decode("utf-8", errors="replace")
+    active_parameter = _count_top_level_commas(argument_text)
+    if parameters:
+        active_parameter = min(active_parameter, len(parameters) - 1)
+    else:
+        active_parameter = 0
+
+    signature_label = f"{symbol.name}({', '.join(parameters)})"
+    signature = types.SignatureInformation(
+        label=signature_label,
+        documentation=f"Routine `{symbol.name}` declared in this document.",
+        parameters=[
+            types.ParameterInformation(label=name)
+            for name in parameters
+        ],
+    )
+    return types.SignatureHelp(
+        signatures=[signature],
+        active_signature=0,
+        active_parameter=active_parameter,
+    )
+
+
+def _count_top_level_commas(text: str) -> int:
+    """Count argument separators, ignoring nested expressions and strings."""
+    depth = 0
+    commas = 0
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 1
+                else:
+                    quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif char == "," and depth == 0:
+            commas += 1
+        index += 1
+    return commas
+
 def rename_edits_at(
     tree: Tree,
     text: str,

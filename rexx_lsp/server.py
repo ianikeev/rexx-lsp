@@ -201,6 +201,18 @@ def create_server(
         word = analysis.word_at(st.text, point)
         return hover.hover_for_word(word)
 
+    @server.feature(
+        types.TEXT_DOCUMENT_SIGNATURE_HELP,
+        types.SignatureHelpOptions(trigger_characters=[","]),
+    )
+    def signature_help(
+        ls: LanguageServer, params: types.SignatureHelpParams
+    ):
+        uri = params.text_document.uri
+        st = state.get(uri) or parse_doc(ls, uri)
+        point = _point_from_position(st.text, ls, params.position)
+        return analysis.signature_help_at(st.tree, st.text, point)
+
     @server.feature(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT)
     def document_highlights(
         ls: LanguageServer, params: types.DocumentHighlightParams
