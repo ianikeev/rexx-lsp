@@ -16,6 +16,14 @@ from dataclasses import dataclass, field
 from lsprotocol import types
 from tree_sitter import Node, Tree
 
+from .semantic import (
+        Symbol,
+        build_semantic_model,
+        collect_references,
+        infer_variable_classes,
+        _top_level_node,
+)
+
 # node type -> (SymbolKind, human label)
 SYMBOL_KINDS: dict[str, tuple[types.SymbolKind, str]] = {
     "class_directive": (types.SymbolKind.Class, "class"),
@@ -191,7 +199,7 @@ def _missing_token_message(token_type: str) -> str:
 
 
 def _snippet(node: Node, text: str) -> str:
-    raw = text[node.start_byte:node.end_byte].strip()
+    raw = _node_text(node, text).strip()
     raw = raw[:MAX_SNIPPET] + ("..." if len(raw) > MAX_SNIPPET else "")
     return f"'{raw}'" if raw else ""
 
@@ -200,7 +208,8 @@ def _snippet(node: Node, text: str) -> str:
 
 
 def _node_text(node: Node, text: str) -> str:
-    return text[node.start_byte:node.end_byte]
+    """Return a syntax node's text using its UTF-8 byte range."""
+    return text.encode("utf-8")[node.start_byte:node.end_byte].decode("utf-8")
 
 
 def _directive_name(node: Node, text: str) -> str | None:
@@ -298,50 +307,47 @@ def _add(
 
 # ------------------------------------------------------------- definitions
 
-
 @dataclass(frozen=True)
 class Definition:
     """A navigable definition site."""
 
-    name: str
-    node: Node
-    kind_label: str
+    symbol: Symbol
     owner_class: str | None = None
 
 
+_KIND_NODE_TYPES = {
+    "class": "class_directive",
+    "method": "method_directive",
+    "routine": "routine_directive",
+    "attribute": "attribute_directive",
+    "constant": "constant_directive",
+    "label": "label",
+}
+
+
 def collect_definitions(tree: Tree, text: str) -> dict[str, list[Definition]]:
-    """Map lowercase name -> definition sites."""
+    """Map lowercase name -> semantic definition sites."""
+    model = build_semantic_model(tree, text)
+
+    scopes = {scope.id: scope for scope in model.scopes}
+    symbols = {symbol.id: symbol for symbol in model.symbols}
+
     table: dict[str, list[Definition]] = {}
-    current_class: str | None = None
 
-    for node in tree.root_node.named_children:
-        if node.type == "class_directive":
-            current_class = _directive_name(node, text)
+    for symbol in model.symbols:
+        owner_class = None
 
-        if node.type not in DEFINABLE:
-            continue
+        if symbol.kind in {"method", "attribute", "constant"}:
+            scope = scopes[symbol.scope_id]
 
-        name = _directive_name(node, text)
-        if not name:
-            continue
+            if scope.kind == "class" and scope.owner_symbol_id is not None:
+                owner = symbols[scope.owner_symbol_id]
+                owner_class = owner.name
 
-        label = SYMBOL_KINDS[node.type][1]
-        owner = (
-            current_class
-            if node.type in (
-                "method_directive",
-                "attribute_directive",
-                "constant_directive",
-            )
-            else None
-        )
-
-        table.setdefault(name.lower(), []).append(
+        table.setdefault(symbol.name.lower(), []).append(
             Definition(
-                name=name,
-                node=node,
-                kind_label=label,
-                owner_class=owner,
+                symbol=symbol,
+                owner_class=owner_class,
             )
         )
 
@@ -364,26 +370,94 @@ def _definition_locations(
     found: list[types.Location] = []
 
     for definition in collect_definitions(tree, text).get(name.lower(), []):
-        if kinds is not None and definition.node.type not in kinds:
-            continue
+        symbol = definition.symbol
+
+        if kinds is not None:
+            node_type = _KIND_NODE_TYPES[symbol.kind]
+            if node_type not in kinds:
+                continue
 
         if owner_class is not None:
             if (definition.owner_class or "").lower() != owner_class.lower():
                 continue
 
-        name_node = definition.node.child_by_field_name("name")
-        if name_node is None:
-            continue
+        source_range = symbol.declaration
 
         found.append(types.Location(
             uri=uri,
             range=lines.range(
-                (name_node.start_point.row, name_node.start_point.column),
-                (name_node.end_point.row, name_node.end_point.column),
+                source_range.start_point,
+                source_range.end_point,
             ),
         ))
 
     return found
+
+
+def symbol_at(
+    tree: Tree,
+    text: str,
+    point: tuple[int, int],
+) -> Symbol | None:
+    """Resolve the semantic symbol at a source position."""
+    row, col = point
+    lines = text.split("\n")
+
+    if row < 0 or row >= len(lines):
+        return None
+
+    line = lines[row]
+    if col < 0 or col >= len(line):
+        return None
+
+    byte_col = len(line[:col].encode("utf-8"))
+    byte_end = byte_col + len(line[col].encode("utf-8"))
+
+    byte_offset = (
+        len("\n".join(lines[:row]).encode("utf-8"))
+        + (1 if row else 0)
+        + byte_col
+    )
+
+    model = build_semantic_model(tree, text)
+    symbols_by_id = {symbol.id: symbol for symbol in model.symbols}
+
+    # Declaration sites are represented by their symbol's declaration range.
+    for symbol in model.symbols:
+        source_range = symbol.declaration
+        if source_range.start_byte <= byte_offset < source_range.end_byte:
+            return symbol
+
+    # References are resolved by symbol identity, not spelling.
+    references = collect_references(tree, text)
+
+    # Find the syntax node under the cursor. This also handles class
+    # references such as .BuildConfig, whose semantic range excludes ".".
+    node = tree.root_node.descendant_for_point_range(
+        (row, byte_col),
+        (row, byte_end),
+    )
+
+    while node is not None and node.type not in {"identifier", "string"}:
+        node = node.parent
+
+    if node is None:
+        return None
+
+    for reference in references:
+        if reference.symbol_id is None:
+            continue
+
+        source_range = reference.range
+        if (
+            node.start_byte <= source_range.start_byte
+            and source_range.end_byte <= node.end_byte
+            and node.start_byte <= byte_offset < node.end_byte
+        ):
+            return symbols_by_id.get(reference.symbol_id)
+
+    return None
+
 
 def definitions_at(
     tree: Tree,
@@ -400,10 +474,10 @@ def definition_at(
     text: str,
     point: tuple[int, int],
     uri: str,
-) -> list[Location]:
-    """Resolve the definition at a cursor position."""
-    lines = text.split("\n")
+) -> list[types.Location]:
+    """Resolve the definition at a source position."""
     row, col = point
+    lines = text.split("\n")
 
     if row < 0 or row >= len(lines):
         return []
@@ -420,16 +494,18 @@ def definition_at(
         (row, byte_end),
     )
 
-    while node is not None and node.type != "identifier":
+    while node is not None and node.type not in {"identifier", "string"}:
         node = node.parent
 
     if node is None:
         return []
 
     name = _node_text(node, text)
+    if not name:
+        return []
 
-    # Class reference: .BuildConfig
-    if name.startswith("."):
+    # A dot-prefixed identifier denotes a class reference.
+    if node.type == "identifier" and name.startswith("."):
         return _definition_locations(
             tree,
             text,
@@ -438,37 +514,70 @@ def definition_at(
             kinds={"class_directive"},
         )
 
-    # Method selector: config~isValid()
-    if node.parent is not None and node.parent.type == "message_part":
-        if name.lower() == "new":
-            return []
+    parent = node.parent
 
-        message = node.parent.parent
-        if message is None or message.type != "message_assignment":
-            return []
+    if parent is None or parent.type != "message_part":
+        return _definition_locations(tree, text, name, uri)
 
-        receiver = message.named_children[0]
-        if receiver.type != "identifier":
-            return []
+    message = parent.parent
+    if message is None:
+        return []
 
-        owner_class = _variable_classes(
-            tree, text
-        ).get(_node_text(receiver, text).lower())
+    children = message.named_children
+    if not children:
+        return []
 
-        if owner_class is None:
-            return []
+    receiver = children[0]
+    if receiver.type != "identifier":
+        return []
 
-        return _definition_locations(
-            tree,
-            text,
-            name,
-            uri,
-            kinds={"method_directive"},
-            owner_class=owner_class,
-        )
+    receiver_name = _node_text(receiver, text)
 
-    # Other identifiers: retain generic lookup.
-    return definitions_at(tree, text, name, uri)
+    # Ordinary method sends are represented by message_assignment.
+    if message.type != "message_assignment":
+        return []
+
+    model = build_semantic_model(tree, text)
+    variable_classes = infer_variable_classes(tree, text)
+
+    top_node = _top_level_node(node)
+
+    current_class_scope = None
+    current_body_scope = None
+    scope_id = model.root_scope_id
+
+    for candidate in tree.root_node.named_children:
+        if candidate.type == "class_directive":
+            current_class_scope = f"scope:class:{candidate.start_byte}"
+            current_body_scope = None
+        elif candidate.type == "method_directive":
+            current_body_scope = f"scope:method:{candidate.start_byte}"
+        elif candidate.type == "routine_directive":
+            current_body_scope = f"scope:routine:{candidate.start_byte}"
+
+        if candidate == top_node:
+            scope_id = (
+                current_body_scope
+                or current_class_scope
+                or model.root_scope_id
+            )
+            break
+
+    owner_class = variable_classes.get(
+        (scope_id, receiver_name.lower())
+    )
+    if owner_class is None:
+        return []
+
+    return _definition_locations(
+        tree,
+        text,
+        name,
+        uri,
+        kinds={"method_directive"},
+        owner_class=owner_class,
+    )
+
 
 def word_at(text: str, point: tuple[int, int]) -> str:
     """Rexx identifier under a (row, char-col) point.
@@ -502,80 +611,98 @@ def _is_word(ch: str) -> bool:
 def references_at(
     tree: Tree,
     text: str,
-    word: str,
+    point: tuple[int, int],
     uri: str,
     include_declaration: bool = True,
 ) -> list[types.Location]:
-    """Find same-file references for a definable symbol."""
-    if not word:
+    """Find same-file references for the symbol at a source position."""
+    symbol = symbol_at(tree, text, point)
+    if symbol is None:
         return []
-    defs = definitions_at(tree, text, word, uri)
-    if not defs:
-        return []
-    def_ranges = [loc.range for loc in defs]
+
+    lines = _Lines(text)
     out: list[types.Location] = []
-    for rng in _identifier_occurrence_ranges(tree, text, word):
-        if include_declaration or not _inside_any(rng, def_ranges):
-            out.append(types.Location(uri=uri, range=rng))
+
+    if include_declaration:
+        source_range = symbol.declaration
+        out.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+        ))
+
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
+
+        source_range = reference.range
+        out.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+        ))
+
     return out
 
 
 def rename_edits_at(
     tree: Tree,
     text: str,
-    word: str,
+    point: tuple[int, int],
     new_name: str,
 ) -> list[types.TextEdit]:
-    """Build same-file rename edits for a definable symbol."""
-    if not word or not _is_valid_symbol(new_name):
+    """Build same-file rename edits for the symbol at a source position."""
+    if not _is_valid_symbol(new_name):
         return []
-    if word.lower() == new_name.lower():
+
+    symbol = symbol_at(tree, text, point)
+    if symbol is None or symbol.name.lower() == new_name.lower():
         return []
-    if not collect_definitions(tree, text).get(word.lower()):
-        return []
-    return [
-        types.TextEdit(range=rng, new_text=new_name)
-        for rng in _identifier_occurrence_ranges(tree, text, word)
+
+    lines = _Lines(text)
+    source_range = symbol.declaration
+
+    # Preserve quotes around string-valued declarations, such as class names.
+    raw_declaration = text.encode("utf-8")[
+        source_range.start_byte:source_range.end_byte
+    ].decode("utf-8")
+
+    declaration_name = new_name
+    if (
+        len(raw_declaration) >= 2
+        and raw_declaration[0] in {"'", '"'}
+        and raw_declaration[-1] == raw_declaration[0]
+    ):
+        declaration_name = raw_declaration[0] + new_name + raw_declaration[-1]
+
+    edits = [
+        types.TextEdit(
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+            new_text=declaration_name,
+        )
     ]
 
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
 
-def _identifier_occurrence_ranges(
-    tree: Tree,
-    text: str,
-    symbol: str,
-) -> list[types.Range]:
-    target = symbol.lower()
-    lines = _Lines(text)
-    out: list[types.Range] = []
-    for node in _walk(tree.root_node):
-        if node.type != "identifier":
-            continue
-        value = text[node.start_byte:node.end_byte]
-        if value.lower() != target:
-            continue
-        out.append(lines.range(
-            (node.start_point.row, node.start_point.column),
-            (node.end_point.row, node.end_point.column),
+        source_range = reference.range
+        edits.append(types.TextEdit(
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+            new_text=new_name,
         ))
-    return out
 
-
-def _range_key(rng: types.Range) -> tuple[int, int, int, int]:
-    return (
-        rng.start.line, rng.start.character,
-        rng.end.line, rng.end.character,
-    )
-
-
-def _inside_any(rng: types.Range, containers: list[types.Range]) -> bool:
-    for c in containers:
-        if _position_leq(c.start, rng.start) and _position_leq(rng.end, c.end):
-            return True
-    return False
-
-
-def _position_leq(a: types.Position, b: types.Position) -> bool:
-    return (a.line, a.character) <= (b.line, b.character)
+    return edits
 
 
 def _is_valid_symbol(name: str) -> bool:
@@ -612,60 +739,3 @@ def _collect_structure_warnings(tree: Tree, text: str) -> list[types.Diagnostic]
             code="select-without-otherwise",
         ))
     return warnings
-
-def _constructor_class(node: Node, text: str) -> str | None:
-    """Return the class name for a direct .Class~new() expression."""
-    if node.type == "expr":
-        children = node.named_children
-        if len(children) != 1:
-            return None
-        node = children[0]
-
-    if node.type != "postfix_expr":
-        return None
-
-    children = node.named_children
-    if len(children) < 2:
-        return None
-
-    class_node, message_node = children[:2]
-
-    if class_node.type != "identifier":
-        return None
-
-    class_name = text.encode()[class_node.start_byte:class_node.end_byte].decode()
-    if not class_name.startswith("."):
-        return None
-
-    if message_node.type != "message_part":
-        return None
-
-    selector = message_node.named_children
-    if not selector or _node_text(selector[0], text).lower() != "new":
-        return None
-
-    return class_name[1:]
-
-
-def _variable_classes(tree: Tree, text: str) -> dict[str, str]:
-    """Infer variable classes from direct constructor assignments."""
-    classes: dict[str, str] = {}
-
-    for node in tree.root_node.named_children:
-        if node.type != "assignment":
-            continue
-
-        name_node = node.child_by_field_name("name")
-        value_node = node.child_by_field_name("value")
-        if name_node is None or value_node is None:
-            continue
-
-        name = _node_text(name_node, text).lower()
-        class_name = _constructor_class(value_node, text)
-
-        if class_name is None:
-            classes.pop(name, None)
-        else:
-            classes[name] = class_name
-
-    return classes

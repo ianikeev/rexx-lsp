@@ -1,3 +1,14 @@
+v0.3.0:
+
+- Semantic model for declarations, symbols, and scopes.
+- Semantic definition lookup for classes, methods, routines, and other declarations.
+- Semantic reference collection and symbol-identity-based rename.
+- Position-based symbol resolution.
+- Receiver-class inference for method resolution.
+- Scope-aware variable class inference.
+- UTF-8-safe source range handling.
+- Regression coverage for semantic analysis and navigation.
+
 v0.2.0:
 
 - Incremental Tree-sitter parsing.
