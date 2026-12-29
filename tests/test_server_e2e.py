@@ -461,7 +461,10 @@ def test_diagnostics_after_erroring_edit(server, tmp_path):
     msg = server.wait_notification("textDocument/publishDiagnostics", uri)
     diags = msg["params"]["diagnostics"]
     assert diags, "unterminated DO must surface as a diagnostic"
-    assert any("missing" in d["message"].lower() for d in diags)
+    assert any(
+        d.get("code") in ("missing-token", "syntax-error")
+        for d in diags
+    ), diags
 
     # a valid full-document change must replace the previous diagnostics
     server.notify("textDocument/didChange", {

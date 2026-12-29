@@ -20,8 +20,8 @@ def test_missing_end_is_reported(parse):
     assert diags, "an unterminated DO must produce at least one diagnostic"
     assert all(d.severity.value == 1 for d in diags)
     assert all(d.source == "rexx-lsp" for d in diags)
-    assert any("missing" in d.message.lower() for d in diags) or any(
-        "syntax error" in d.message.lower() for d in diags
+    assert any(
+        d.code in ("missing-token", "syntax-error") for d in diags
     )
 
 
@@ -57,7 +57,7 @@ def test_diagnostic_range_uses_utf16_columns(parse):
     diags = collect_diagnostics(tree, text)
 
     syntax_error = next(
-        d for d in diags if "syntax error" in d.message
+        d for d in diags if d.code == "syntax-error"
     )
     assert syntax_error.range.start.line == 0
     assert syntax_error.range.start.character == 10
@@ -72,3 +72,34 @@ def test_syntax_only_excludes_structure_warnings(parse):
     diags = collect_diagnostics(tree, text, include_warnings=False)
 
     assert diags == []
+
+
+
+def test_error_diagnostic_has_stable_code_and_message(parse):
+    text = "say 'ok'\nif then\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+    syntax = [d for d in diags if d.code == "syntax-error"]
+
+    assert syntax
+    assert all(d.message.startswith("Unexpected syntax") for d in syntax)
+
+
+def test_missing_token_messages_are_user_facing():
+    from rexx_lsp.analysis import _missing_token_message
+
+    assert _missing_token_message("END") == "Expected END."
+    assert _missing_token_message("THEN") == "Expected THEN."
+    assert _missing_token_message("identifier") == "Expected an identifier."
+    assert _missing_token_message("internal_rule") == "Expected a required token."
+
+
+def test_structural_warning_has_stable_code(parse):
+    text = "select\n  when x = 1 then say 'x'\nend\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+    warning = next(d for d in diags if d.severity.value == 2)
+
+    assert warning.code == "select-without-otherwise"
