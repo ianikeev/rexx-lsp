@@ -131,9 +131,11 @@ def collect_diagnostics(
     lines = _Lines(text)
     diags: list[types.Diagnostic] = []
 
-    def visit(node: Node) -> None:
+    def visit(node: Node, *, inside_error: bool = False) -> None:
         for child in node.children:
-            if child.type == "ERROR":
+            is_error = child.type == "ERROR"
+
+            if is_error and not inside_error:
                 snippet = _snippet(child, text)
                 message = "Unexpected syntax" + (
                     f" near {snippet}" if snippet else ""
@@ -159,7 +161,8 @@ def collect_diagnostics(
                     source="rexx-lsp",
                     code="missing-token",
                 ))
-            visit(child)
+
+            visit(child, inside_error=inside_error or is_error)
 
     visit(tree.root_node)
     if include_warnings:

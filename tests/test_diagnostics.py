@@ -103,3 +103,34 @@ def test_structural_warning_has_stable_code(parse):
     warning = next(d for d in diags if d.severity.value == 2)
 
     assert warning.code == "select-without-otherwise"
+
+
+def test_nested_error_nodes_produce_one_diagnostic(parse):
+    for text in ("say 'x' ) ] }\n", "say 'unfinished\n"):
+        tree = parse(text)
+        diags = collect_diagnostics(tree, text)
+        syntax = [d for d in diags if d.code == "syntax-error"]
+
+        assert len(syntax) == 1, (text, syntax)
+
+
+def test_independent_error_nodes_are_preserved(parse):
+    text = "if then\nsay +\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+    syntax = [d for d in diags if d.code == "syntax-error"]
+
+    assert len(syntax) == 2
+    assert [d.range.start.line for d in syntax] == [0, 1]
+
+
+def test_missing_token_is_preserved(parse):
+    text = "say (1 + 2\n"
+    tree = parse(text)
+
+    diags = collect_diagnostics(tree, text)
+    missing = [d for d in diags if d.code == "missing-token"]
+
+    assert len(missing) == 1
+    assert missing[0].message == "Expected ')'."
