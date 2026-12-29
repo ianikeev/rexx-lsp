@@ -574,80 +574,98 @@ def _is_word(ch: str) -> bool:
 def references_at(
     tree: Tree,
     text: str,
-    word: str,
+    point: tuple[int, int],
     uri: str,
     include_declaration: bool = True,
 ) -> list[types.Location]:
-    """Find same-file references for a definable symbol."""
-    if not word:
+    """Find same-file references for the symbol at a source position."""
+    symbol = symbol_at(tree, text, point)
+    if symbol is None:
         return []
-    defs = definitions_at(tree, text, word, uri)
-    if not defs:
-        return []
-    def_ranges = [loc.range for loc in defs]
+
+    lines = _Lines(text)
     out: list[types.Location] = []
-    for rng in _identifier_occurrence_ranges(tree, text, word):
-        if include_declaration or not _inside_any(rng, def_ranges):
-            out.append(types.Location(uri=uri, range=rng))
+
+    if include_declaration:
+        source_range = symbol.declaration
+        out.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+        ))
+
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
+
+        source_range = reference.range
+        out.append(types.Location(
+            uri=uri,
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+        ))
+
     return out
 
 
 def rename_edits_at(
     tree: Tree,
     text: str,
-    word: str,
+    point: tuple[int, int],
     new_name: str,
 ) -> list[types.TextEdit]:
-    """Build same-file rename edits for a definable symbol."""
-    if not word or not _is_valid_symbol(new_name):
+    """Build same-file rename edits for the symbol at a source position."""
+    if not _is_valid_symbol(new_name):
         return []
-    if word.lower() == new_name.lower():
+
+    symbol = symbol_at(tree, text, point)
+    if symbol is None or symbol.name.lower() == new_name.lower():
         return []
-    if not collect_definitions(tree, text).get(word.lower()):
-        return []
-    return [
-        types.TextEdit(range=rng, new_text=new_name)
-        for rng in _identifier_occurrence_ranges(tree, text, word)
+
+    lines = _Lines(text)
+    source_range = symbol.declaration
+
+    # Preserve quotes around string-valued declarations, such as class names.
+    raw_declaration = text.encode("utf-8")[
+        source_range.start_byte:source_range.end_byte
+    ].decode("utf-8")
+
+    declaration_name = new_name
+    if (
+        len(raw_declaration) >= 2
+        and raw_declaration[0] in {"'", '"'}
+        and raw_declaration[-1] == raw_declaration[0]
+    ):
+        declaration_name = raw_declaration[0] + new_name + raw_declaration[-1]
+
+    edits = [
+        types.TextEdit(
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+            new_text=declaration_name,
+        )
     ]
 
+    for reference in collect_references(tree, text):
+        if reference.symbol_id != symbol.id:
+            continue
 
-def _identifier_occurrence_ranges(
-    tree: Tree,
-    text: str,
-    symbol: str,
-) -> list[types.Range]:
-    target = symbol.lower()
-    lines = _Lines(text)
-    out: list[types.Range] = []
-    for node in _walk(tree.root_node):
-        if node.type != "identifier":
-            continue
-        value = text[node.start_byte:node.end_byte]
-        if value.lower() != target:
-            continue
-        out.append(lines.range(
-            (node.start_point.row, node.start_point.column),
-            (node.end_point.row, node.end_point.column),
+        source_range = reference.range
+        edits.append(types.TextEdit(
+            range=lines.range(
+                source_range.start_point,
+                source_range.end_point,
+            ),
+            new_text=new_name,
         ))
-    return out
 
-
-def _range_key(rng: types.Range) -> tuple[int, int, int, int]:
-    return (
-        rng.start.line, rng.start.character,
-        rng.end.line, rng.end.character,
-    )
-
-
-def _inside_any(rng: types.Range, containers: list[types.Range]) -> bool:
-    for c in containers:
-        if _position_leq(c.start, rng.start) and _position_leq(rng.end, c.end):
-            return True
-    return False
-
-
-def _position_leq(a: types.Position, b: types.Position) -> bool:
-    return (a.line, a.character) <= (b.line, b.character)
+    return edits
 
 
 def _is_valid_symbol(name: str) -> bool:

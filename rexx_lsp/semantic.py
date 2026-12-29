@@ -442,9 +442,6 @@ def collect_references(tree: Tree, text: str) -> tuple[Reference, ...]:
       - label_target
       - class_reference
       - method_selector
-
-    Method selectors are collected but deliberately left unresolved:
-    resolving them requires receiver-class inference.
     """
     model = build_semantic_model(tree, text)
 
