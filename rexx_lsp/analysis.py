@@ -20,6 +20,7 @@ from .semantic import (
         Symbol,
         build_semantic_model,
         collect_references,
+        directive_name,
         infer_variable_classes,
         _top_level_node,
 )
@@ -212,18 +213,6 @@ def _node_text(node: Node, text: str) -> str:
     return text.encode("utf-8")[node.start_byte:node.end_byte].decode("utf-8")
 
 
-def _directive_name(node: Node, text: str) -> str | None:
-    """The value of the `name` field of a directive, quotes stripped."""
-    name_node = node.child_by_field_name("name")
-    if name_node is None:
-        return None
-    raw = _node_text(name_node, text)
-    if name_node.type == "string" and len(raw) >= 2 and raw[0] == raw[-1] \
-            and raw[0] in "'\"":
-        raw = raw[1:-1]
-    return raw or None
-
-
 def document_symbols(tree: Tree, text: str) -> list[types.DocumentSymbol]:
     """Build a document-symbol outline.
 
@@ -243,7 +232,7 @@ def document_symbols(tree: Tree, text: str) -> list[types.DocumentSymbol]:
         if info is None:
             continue
         kind, label = info
-        name = _directive_name(node, text)
+        name = directive_name(node, text)
         if not name:
             continue
         name_node = node.child_by_field_name("name")

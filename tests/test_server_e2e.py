@@ -675,3 +675,304 @@ def test_incremental_ranged_changes_and_versions(server, tmp_path):
     server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
     closed = server.wait_notification("textDocument/publishDiagnostics", uri)
     assert closed["params"]["diagnostics"] == []
+
+
+def test_cross_file_definition(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::routine shared\n"
+        "  return 1\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call shared\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": caller_uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": caller_source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", caller_uri)
+
+    result = server.request("textDocument/definition", {
+        "textDocument": {"uri": caller_uri},
+        "position": {
+            "line": 1,
+            "character": caller_source.splitlines()[1].index("shared"),
+        },
+    })
+
+    assert result, "expected a cross-file definition"
+    assert len(result) == 1
+    assert result[0]["uri"] == library_uri
+    assert result[0]["range"]["start"] == {
+        "line": 0,
+        "character": 10,
+    }
+
+
+def test_cross_file_references(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::routine shared\n"
+        "  return 1\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call shared\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": caller_uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": caller_source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", caller_uri)
+
+    result = server.request("textDocument/references", {
+        "textDocument": {"uri": caller_uri},
+        "position": {
+            "line": 1,
+            "character": caller_source.splitlines()[1].index("shared"),
+        },
+        "context": {"includeDeclaration": True},
+    })
+
+    assert result, "expected cross-file references"
+
+    locations = {
+        (item["uri"], item["range"]["start"]["line"],
+         item["range"]["start"]["character"])
+        for item in result
+    }
+
+    assert (library_uri, 0, 10) in locations
+    assert (caller_uri, 1, 7) in locations
+
+
+def test_cross_file_rename(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::routine shared\n"
+        "  return 1\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call shared\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": caller_uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": caller_source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", caller_uri)
+
+    result = server.request("textDocument/rename", {
+        "textDocument": {"uri": caller_uri},
+        "position": {
+            "line": 1,
+            "character": caller_source.splitlines()[1].index("shared"),
+        },
+        "newName": "renamed",
+    })
+
+    assert result
+    changes = result["changes"]
+
+    assert library_uri in changes
+    assert caller_uri in changes
+
+    library_edits = changes[library_uri]
+    caller_edits = changes[caller_uri]
+
+    assert len(library_edits) == 1
+    assert library_edits[0]["newText"] == "renamed"
+    assert library_edits[0]["range"]["start"] == {
+        "line": 0,
+        "character": 10,
+    }
+
+    assert len(caller_edits) == 1
+    assert caller_edits[0]["newText"] == "renamed"
+    assert caller_edits[0]["range"]["start"] == {
+        "line": 1,
+        "character": 7,
+    }
+
+
+def test_workspace_symbols(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::class Account\n"
+        "::method calculate\n"
+        "::routine calculate_helper\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call calculate_helper\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    result = server.request("workspace/symbol", {
+        "query": "CALCULATE",
+    })
+
+    assert len(result) == 2
+    assert {item["name"] for item in result} == {
+        "calculate",
+        "calculate_helper",
+    }
+
+    method = next(
+        item for item in result
+        if item["name"] == "calculate"
+    )
+    assert method["kind"] == 6  # Method
+    assert method["containerName"] == "Account"
+    assert method["location"]["uri"] == library_uri
+    assert method["location"]["range"]["start"] == {
+        "line": 1,
+        "character": 9,
+    }
+
+    routine = next(
+        item for item in result
+        if item["name"] == "calculate_helper"
+    )
+    assert routine["kind"] == 12  # Function
+    assert routine["location"]["uri"] == library_uri
+
+
+def test_workspace_symbols_empty_query(server, tmp_path):
+    source_uri = (tmp_path / "library.rexx").as_uri()
+    source = (
+        "::class Account\n"
+        "::method calculate\n"
+        "::routine helper\n"
+    )
+    (tmp_path / "library.rexx").write_text(
+        source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    result = server.request("workspace/symbol", {"query": ""})
+
+    assert {item["name"] for item in result} == {
+        "Account",
+        "calculate",
+        "helper",
+    }
+    assert all(
+        item["location"]["uri"] == source_uri
+        for item in result
+    )
+
+
+def test_workspace_symbols_include_duplicate_names(server, tmp_path):
+    first_uri = (tmp_path / "first.rexx").as_uri()
+    second_uri = (tmp_path / "second.rexx").as_uri()
+
+    (tmp_path / "first.rexx").write_text(
+        "::routine calculate\n", encoding="utf-8"
+    )
+    (tmp_path / "second.rexx").write_text(
+        "::routine calculate\n", encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    result = server.request(
+        "workspace/symbol",
+        {"query": "calculate"},
+    )
+
+    assert len(result) == 2
+    assert {item["name"] for item in result} == {"calculate"}
+    assert {
+        item["location"]["uri"] for item in result
+    } == {first_uri, second_uri}

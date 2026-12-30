@@ -17,7 +17,14 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from tree_sitter import Language, Parser, Tree
 
-from rexx_lsp import analysis, completion, formatting, hover, regina
+from rexx_lsp import(
+    analysis,
+    completion,
+    formatting,
+    hover,
+    regina,
+    workspace,
+)
 from rexx_lsp.grammar import load_language
 
 logger = logging.getLogger(__name__)
@@ -47,9 +54,132 @@ def create_server(
     if language is None:
         language = load_language()
     parser = Parser(language)
+    index_parser = Parser(language)
+    workspace_index = workspace.WorkspaceIndex()
 
     state: dict[str, _DocState] = {}
     server = LanguageServer("rexx-lsp", __import__("rexx_lsp").__version__)
+
+    workspace_state = workspace.WorkspaceState()
+
+    def refresh_workspace_index() -> None:
+        workspace_index.refresh_files(
+            workspace_state.files,
+            index_parser,
+        )
+
+        # Open documents take precedence over their disk versions.
+        for uri, doc_state in state.items():
+            path = workspace.file_uri_path(uri)
+            if path is None:
+                continue
+
+            if any(path.is_relative_to(root) for root in workspace_state.roots):
+                workspace_index.update_document(
+                    uri,
+                    doc_state.tree,
+                    doc_state.text,
+                )
+
+    def is_workspace_source(uri: str) -> bool:
+        path = workspace.file_uri_path(uri)
+        if path is None:
+            return False
+
+        return (
+            path.suffix.lower() in workspace.SOURCE_SUFFIXES
+            and any(
+                path.is_relative_to(root)
+                for root in workspace_state.roots
+            )
+        )
+
+    def update_open_document_index(
+        uri: str,
+        doc_state: _DocState,
+    ) -> None:
+        if is_workspace_source(uri):
+            workspace_index.update_document(
+                uri,
+                doc_state.tree,
+                doc_state.text,
+            )
+
+    def restore_disk_document(uri: str) -> None:
+        if not is_workspace_source(uri):
+            workspace_index.remove_document(uri)
+            return
+
+        path = workspace.file_uri_path(uri)
+        if path is None:
+            workspace_index.remove_document(uri)
+            return
+
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            workspace_index.remove_document(uri)
+            return
+
+        tree = index_parser.parse(text.encode("utf-8"))
+        workspace_index.update_document(uri, tree, text)
+
+    def reference_at(
+        uri: str,
+        text: str,
+        point: tuple[int, int],
+    ) -> workspace.Reference | None:
+        """Find the indexed reference under a character position."""
+        document = workspace_index.get_document(uri)
+        if document is None:
+            return None
+
+        row, col = point
+        lines = text.split("\n")
+
+        if row < 0 or row >= len(lines):
+            return None
+
+        byte_col = len(lines[row][:col].encode("utf-8"))
+        position = (row, byte_col)
+
+        for reference in document.references:
+            source_range = reference.range
+            if (
+                source_range.start_point
+                <= position
+                < source_range.end_point
+            ):
+                return reference
+
+        return None
+
+    def workspace_target_at(
+        uri: str,
+        st: _DocState,
+        point: tuple[int, int],
+    ) -> workspace.WorkspaceSymbol | None:
+        """Return one unambiguous routine or class target at POINT."""
+        symbol = analysis.symbol_at(st.tree, st.text, point)
+
+        if symbol is not None:
+            if symbol.kind not in {"routine", "class"}:
+                return None
+            return workspace.WorkspaceSymbol(uri, symbol)
+
+        reference = reference_at(uri, st.text, point)
+        if reference is None:
+            return None
+
+        result = workspace_index.resolve_reference(uri, reference)
+
+        if (
+            result.status not in {"local", "workspace"}
+            or len(result.candidates) != 1
+        ):
+            return None
+
+        return result.candidates[0]
 
     # ---------------------------------------------------------- helpers
 
@@ -87,12 +217,52 @@ def create_server(
             version=st.version,
         )
 
+
+    @server.feature(types.INITIALIZE)
+    def initialize(ls: LanguageServer, params: types.InitializeParams):
+        if params.workspace_folders is not None:
+            folder_uris = [
+                folder.uri for folder in params.workspace_folders
+            ]
+        elif ls.workspace.root_uri is not None:
+            folder_uris = [ls.workspace.root_uri]
+        elif ls.workspace.root_path is not None:
+            workspace_state.refresh([ls.workspace.root_path])
+            refresh_workspace_index()
+            return
+        else:
+            folder_uris = []
+
+        folders = (
+            path
+            for uri in folder_uris
+            if (path := workspace.file_uri_path(uri)) is not None
+        )
+        workspace_state.refresh(folders)
+        refresh_workspace_index()
+
+
+    @server.feature(types.WORKSPACE_DID_CHANGE_WORKSPACE_FOLDERS)
+    def did_change_workspace_folders(
+        ls: LanguageServer,
+        params: types.DidChangeWorkspaceFoldersParams,
+    ):
+        folders = (
+            path
+            for folder in ls.workspace.folders.values()
+            if (path := workspace.file_uri_path(folder.uri)) is not None
+        )
+        workspace_state.refresh(folders)
+        refresh_workspace_index()
+
     # ----------------------------------------------------- notifications
 
     @server.feature(types.TEXT_DOCUMENT_DID_OPEN)
     def did_open(ls: LanguageServer, params: types.DidOpenTextDocumentParams):
         uri = params.text_document.uri
-        publish_full(ls, uri, parse_doc(ls, uri))
+        st = parse_doc(ls, uri)
+        update_open_document_index(uri, st)
+        publish_full(ls, uri, st)
 
     @server.feature(types.TEXT_DOCUMENT_DID_CHANGE)
     def did_change(
@@ -138,6 +308,7 @@ def create_server(
                 )
                 st = parse_doc(ls, uri)
 
+        update_open_document_index(uri, st)
         publish_full(ls, uri, st)
 
     @server.feature(types.TEXT_DOCUMENT_DID_SAVE)
@@ -147,6 +318,9 @@ def create_server(
         doc = ls.workspace.get_text_document(uri)
         if st is None or st.text != doc.source:
             st = parse_doc(ls, uri)
+
+        update_open_document_index(uri, st)
+
         diags = analysis.collect_diagnostics(st.tree, st.text)
         if regina_check:
             interpreter_diags = regina.run_check(st.text, regina_path)
@@ -160,10 +334,13 @@ def create_server(
         publish(ls, uri, diags, version=st.version)
 
     @server.feature(types.TEXT_DOCUMENT_DID_CLOSE)
-    def did_close(ls: LanguageServer,
-                  params: types.DidCloseTextDocumentParams):
+    def did_close(
+        ls: LanguageServer,
+        params: types.DidCloseTextDocumentParams,
+    ):
         uri = params.text_document.uri
         state.pop(uri, None)
+        restore_disk_document(uri)
         publish(ls, uri, [])  # clear stale squiggles
 
     # --------------------------------------------------------- requests
@@ -175,12 +352,86 @@ def create_server(
         st = state.get(uri) or parse_doc(ls, uri)
         return analysis.document_symbols(st.tree, st.text)
 
+    @server.feature(types.WORKSPACE_SYMBOL)
+    def workspace_symbols(
+        ls: LanguageServer,
+        params: types.WorkspaceSymbolParams,
+    ):
+        query = params.query.casefold()
+        symbol_kinds = {
+            label: kind
+            for _, (kind, label) in analysis.SYMBOL_KINDS.items()
+        }
+
+        results = []
+
+        for item in workspace_index.iter_symbols():
+            symbol = item.symbol
+
+            if query and query not in symbol.name.casefold():
+                continue
+
+            kind = symbol_kinds.get(symbol.kind)
+            if kind is None:
+                continue
+
+            document = workspace_index.get_document(item.uri)
+            if document is None:
+                continue
+
+            results.append(
+                types.SymbolInformation(
+                    name=symbol.name,
+                    kind=kind,
+                    location=types.Location(
+                        uri=item.uri,
+                        range=analysis._Lines(document.text).range(
+                            symbol.declaration.start_point,
+                            symbol.declaration.end_point,
+                        ),
+                    ),
+                    container_name=item.owner_class,
+                )
+            )
+
+        return results
+
     @server.feature(types.TEXT_DOCUMENT_DEFINITION)
     def definition(ls: LanguageServer, params: types.DefinitionParams):
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        return analysis.definition_at(st.tree, st.text, point, uri)
+
+        # Preserve existing same-document navigation, including methods
+        # and labels.
+        locations = analysis.definition_at(
+            st.tree, st.text, point, uri
+        )
+        if locations:
+            return locations
+
+        # Resolve routine calls and class references across the workspace.
+        update_open_document_index(uri, st)
+        target = workspace_target_at(uri, st, point)
+
+        if target is None:
+            return []
+
+        declaration = target.symbol.declaration
+        document = workspace_index.get_document(target.uri)
+
+        if document is None:
+            return []
+
+        return [
+            types.Location(
+                uri=target.uri,
+                range=analysis._Lines(document.text).range(
+                    declaration.start_point,
+                    declaration.end_point,
+                ),
+            )
+        ]
 
     @server.feature(types.TEXT_DOCUMENT_COMPLETION)
     def complete(ls: LanguageServer, params: types.CompletionParams):
@@ -243,28 +494,174 @@ def create_server(
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        return analysis.references_at(
-            st.tree,
-            st.text,
-            point,
-            uri,
-            include_declaration=params.context.include_declaration,
-        )
+
+        # Documents outside the configured workspace retain the
+        # existing document-local references behaviour.
+        if workspace_index.get_document(uri) is None:
+            return analysis.references_at(
+                st.tree,
+                st.text,
+                point,
+                uri,
+                include_declaration=params.context.include_declaration,
+            )
+
+        update_open_document_index(uri, st)
+        target = workspace_target_at(uri, st, point)
+
+        if target is None:
+            # Preserve existing same-document behavior for methods,
+            # labels, and other locally resolved symbols.
+            return analysis.references_at(
+                st.tree,
+                st.text,
+                point,
+                uri,
+                include_declaration=params.context.include_declaration,
+            )
+
+        target_key = (target.uri, target.symbol.id)
+        locations = []
+
+        for document_uri, document in workspace_index.iter_documents():
+            lines = analysis._Lines(document.text)
+
+            if params.context.include_declaration:
+                for symbol in document.model.symbols:
+                    if (document_uri, symbol.id) != target_key:
+                        continue
+
+                    source_range = symbol.declaration
+                    locations.append(
+                        types.Location(
+                            uri=document_uri,
+                            range=lines.range(
+                                source_range.start_point,
+                                source_range.end_point,
+                            ),
+                        )
+                    )
+
+            for reference in document.references:
+                result = workspace_index.resolve_reference(
+                    document_uri,
+                    reference,
+                )
+
+                if result.status not in {"local", "workspace"}:
+                    continue
+
+                if not any(
+                    (candidate.uri, candidate.symbol.id) == target_key
+                    for candidate in result.candidates
+                ):
+                    continue
+
+                source_range = reference.range
+                locations.append(
+                    types.Location(
+                        uri=document_uri,
+                        range=lines.range(
+                            source_range.start_point,
+                            source_range.end_point,
+                        ),
+                    )
+                )
+
+        locations.sort(key=lambda item: (
+            item.uri,
+            item.range.start.line,
+            item.range.start.character,
+        ))
+
+        return locations
+
 
     @server.feature(types.TEXT_DOCUMENT_RENAME)
     def rename(ls: LanguageServer, params: types.RenameParams):
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        edits = analysis.rename_edits_at(
-            st.tree,
-            st.text,
-            point,
+
+        # Preserve document-local rename for files outside the workspace.
+        if workspace_index.get_document(uri) is None:
+            edits = analysis.rename_edits_at(
+                st.tree, st.text, point, params.new_name
+            )
+            if not edits:
+                return None
+            return types.WorkspaceEdit(changes={uri: edits})
+
+        update_open_document_index(uri, st)
+        target = workspace_target_at(uri, st, point)
+
+        # Preserve existing behaviour for methods, labels, and other
+        # symbols not yet supported by workspace-wide resolution.
+        if target is None:
+            edits = analysis.rename_edits_at(
+                st.tree, st.text, point, params.new_name
+            )
+            if not edits:
+                return None
+            return types.WorkspaceEdit(changes={uri: edits})
+
+        document = workspace_index.get_document(target.uri)
+        if document is None:
+            return None
+
+        # Ask the existing rename implementation to validate the new
+        # name and construct the declaration edit. This also preserves
+        # quotes around string-valued class declarations.
+        declaration = target.symbol.declaration
+        row, byte_col = declaration.start_point
+        line = document.text.splitlines()[row]
+        char_col = len(line.encode("utf-8")[:byte_col].decode("utf-8"))
+
+        declaration_edits = analysis.rename_edits_at(
+            document.tree,
+            document.text,
+            (row, char_col),
             params.new_name,
         )
-        if not edits:
+        if not declaration_edits:
             return None
-        return types.WorkspaceEdit(changes={uri: edits})
+
+        target_key = (target.uri, target.symbol.id)
+        changes: dict[str, list[types.TextEdit]] = {
+            target.uri: [declaration_edits[0]]
+        }
+
+        # Find every reference that resolves to this exact declaration.
+        for document_uri, indexed in workspace_index.iter_documents():
+            lines = analysis._Lines(indexed.text)
+
+            for reference in indexed.references:
+                result = workspace_index.resolve_reference(
+                    document_uri,
+                    reference,
+                )
+
+                if result.status not in {"local", "workspace"}:
+                    continue
+
+                if not any(
+                    (candidate.uri, candidate.symbol.id) == target_key
+                    for candidate in result.candidates
+                ):
+                    continue
+
+                source_range = reference.range
+                changes.setdefault(document_uri, []).append(
+                    types.TextEdit(
+                        range=lines.range(
+                            source_range.start_point,
+                            source_range.end_point,
+                        ),
+                        new_text=params.new_name,
+                    )
+                )
+
+        return types.WorkspaceEdit(changes=changes)
 
 
     async def get_keyword_case(ls: LanguageServer) -> str:
