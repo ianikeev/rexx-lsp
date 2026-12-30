@@ -768,3 +768,36 @@ def test_workspace_index_classifies_explicit_external_routine(
     )
 
     assert result.status == "external"
+
+
+def test_workspace_index_prefers_workspace_routine_over_external(parse):
+    index = WorkspaceIndex()
+    library_text = "::routine shared\n  return 1\n"
+    caller_text = "::routine caller\n  call shared\n"
+
+    index.update_document(
+        "file:///project/library.rexx",
+        parse(library_text),
+        library_text,
+    )
+    index.update_document(
+        "file:///project/caller.rexx",
+        parse(caller_text),
+        caller_text,
+    )
+    index.external_routines.add("SHARED")
+
+    caller = index.get_document("file:///project/caller.rexx")
+    reference = next(
+        ref for ref in caller.references
+        if ref.role == "routine_call"
+    )
+
+    result = index.resolve_reference(
+        "file:///project/caller.rexx",
+        reference,
+    )
+
+    assert result.status == "workspace"
+    assert len(result.candidates) == 1
+    assert result.candidates[0].uri == "file:///project/library.rexx"

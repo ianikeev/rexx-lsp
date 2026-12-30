@@ -388,7 +388,7 @@ def create_server(
                 ),
             )
         ]
-        
+
     @server.feature(types.TEXT_DOCUMENT_COMPLETION)
     def complete(ls: LanguageServer, params: types.CompletionParams):
         uri = params.text_document.uri
@@ -532,20 +532,92 @@ def create_server(
 
         return locations
 
+
     @server.feature(types.TEXT_DOCUMENT_RENAME)
     def rename(ls: LanguageServer, params: types.RenameParams):
         uri = params.text_document.uri
         st = state.get(uri) or parse_doc(ls, uri)
         point = _point_from_position(st.text, ls, params.position)
-        edits = analysis.rename_edits_at(
-            st.tree,
-            st.text,
-            point,
+
+        # Preserve document-local rename for files outside the workspace.
+        if workspace_index.get_document(uri) is None:
+            edits = analysis.rename_edits_at(
+                st.tree, st.text, point, params.new_name
+            )
+            if not edits:
+                return None
+            return types.WorkspaceEdit(changes={uri: edits})
+
+        update_open_document_index(uri, st)
+        target = workspace_target_at(uri, st, point)
+
+        # Preserve existing behaviour for methods, labels, and other
+        # symbols not yet supported by workspace-wide resolution.
+        if target is None:
+            edits = analysis.rename_edits_at(
+                st.tree, st.text, point, params.new_name
+            )
+            if not edits:
+                return None
+            return types.WorkspaceEdit(changes={uri: edits})
+
+        document = workspace_index.get_document(target.uri)
+        if document is None:
+            return None
+
+        # Ask the existing rename implementation to validate the new
+        # name and construct the declaration edit. This also preserves
+        # quotes around string-valued class declarations.
+        declaration = target.symbol.declaration
+        row, byte_col = declaration.start_point
+        line = document.text.splitlines()[row]
+        char_col = len(line.encode("utf-8")[:byte_col].decode("utf-8"))
+
+        declaration_edits = analysis.rename_edits_at(
+            document.tree,
+            document.text,
+            (row, char_col),
             params.new_name,
         )
-        if not edits:
+        if not declaration_edits:
             return None
-        return types.WorkspaceEdit(changes={uri: edits})
+
+        target_key = (target.uri, target.symbol.id)
+        changes: dict[str, list[types.TextEdit]] = {
+            target.uri: [declaration_edits[0]]
+        }
+
+        # Find every reference that resolves to this exact declaration.
+        for document_uri, indexed in workspace_index.iter_documents():
+            lines = analysis._Lines(indexed.text)
+
+            for reference in indexed.references:
+                result = workspace_index.resolve_reference(
+                    document_uri,
+                    reference,
+                )
+
+                if result.status not in {"local", "workspace"}:
+                    continue
+
+                if not any(
+                    (candidate.uri, candidate.symbol.id) == target_key
+                    for candidate in result.candidates
+                ):
+                    continue
+
+                source_range = reference.range
+                changes.setdefault(document_uri, []).append(
+                    types.TextEdit(
+                        range=lines.range(
+                            source_range.start_point,
+                            source_range.end_point,
+                        ),
+                        new_text=params.new_name,
+                    )
+                )
+
+        return types.WorkspaceEdit(changes=changes)
 
 
     async def get_keyword_case(ls: LanguageServer) -> str:

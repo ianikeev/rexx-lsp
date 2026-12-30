@@ -336,14 +336,6 @@ class WorkspaceIndex:
         if len(local_matches) > 1:
             return ResolutionResult("ambiguous", name, local_matches)
 
-        # External classification is explicit, never inferred from absence.
-        if (
-            kind == "routine"
-            and name.casefold()
-            in {item.casefold() for item in self.external_routines}
-        ):
-            return ResolutionResult("external", name)
-
         workspace_matches = tuple(
             candidate
             for candidate in self.lookup(name, kind=kind)
@@ -363,6 +355,14 @@ class WorkspaceIndex:
                 name,
                 workspace_matches,
             )
+
+        # External classification is explicit, never inferred from absence.
+        if (
+            kind == "routine"
+            and name.casefold()
+            in {item.casefold() for item in self.external_routines}
+        ):
+            return ResolutionResult("external", name)
 
         return ResolutionResult("unresolved", name)
 
