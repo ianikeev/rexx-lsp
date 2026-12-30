@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexx-lsp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Language server for Rexx and ooRexx, built on the tree-sitter-rexx grammar"
 requires-python = ">=3.13"
 license = "GPL-3.0-or-later"
