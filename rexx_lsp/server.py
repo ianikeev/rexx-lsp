@@ -17,7 +17,14 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from tree_sitter import Language, Parser, Tree
 
-from rexx_lsp import analysis, completion, formatting, hover, regina
+from rexx_lsp import(
+    analysis,
+    completion,
+    formatting,
+    hover,
+    regina,
+    workspace,
+)
 from rexx_lsp.grammar import load_language
 
 logger = logging.getLogger(__name__)
@@ -50,6 +57,8 @@ def create_server(
 
     state: dict[str, _DocState] = {}
     server = LanguageServer("rexx-lsp", __import__("rexx_lsp").__version__)
+
+    workspace_state = workspace.WorkspaceState()
 
     # ---------------------------------------------------------- helpers
 
@@ -86,6 +95,41 @@ def create_server(
             ls, uri, analysis.collect_diagnostics(st.tree, st.text),
             version=st.version,
         )
+
+
+    @server.feature(types.INITIALIZE)
+    def initialize(ls: LanguageServer, params: types.InitializeParams):
+        if params.workspace_folders is not None:
+            folder_uris = [
+                folder.uri for folder in params.workspace_folders
+            ]
+        elif ls.workspace.root_uri is not None:
+            folder_uris = [ls.workspace.root_uri]
+        elif ls.workspace.root_path is not None:
+            workspace_state.refresh([ls.workspace.root_path])
+            return
+        else:
+            folder_uris = []
+
+        folders = (
+            path
+            for uri in folder_uris
+            if (path := workspace.file_uri_path(uri)) is not None
+        )
+        workspace_state.refresh(folders)
+
+
+    @server.feature(types.WORKSPACE_DID_CHANGE_WORKSPACE_FOLDERS)
+    def did_change_workspace_folders(
+        ls: LanguageServer,
+        params: types.DidChangeWorkspaceFoldersParams,
+    ):
+        folders = (
+            path
+            for folder in ls.workspace.folders.values()
+            if (path := workspace.file_uri_path(folder.uri)) is not None
+        )
+        workspace_state.refresh(folders)
 
     # ----------------------------------------------------- notifications
 

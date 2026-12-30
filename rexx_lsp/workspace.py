@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 
 PROJECT_MARKERS = (
@@ -42,6 +45,43 @@ DEFAULT_EXCLUDED_DIRS = frozenset({
     "build",
     "dist",
 })
+
+def file_uri_path(uri: str) -> Path | None:
+    """Convert a local file URI to a filesystem path."""
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+
+    path = url2pathname(parsed.path)
+    if parsed.netloc and parsed.netloc != "localhost":
+        path = f"//{parsed.netloc}{path}"
+
+    return Path(path).resolve()
+
+
+@dataclass
+class WorkspaceState:
+    """Filesystem inventory for the currently selected workspace folders."""
+
+    roots: tuple[Path, ...] = field(default_factory=tuple)
+    files: tuple[Path, ...] = field(default_factory=tuple)
+
+    def refresh(self, folders: Iterable[str | Path]) -> None:
+        """Rebuild project roots and source-file inventory."""
+        # Use an explicit loop, it is clearer and avoids repeated
+        # filesystem resolution
+        base_roots = set()
+        for folder in folders:
+            path = _normalise(folder)
+            if path.is_dir():
+                base_roots.add(path)
+
+        roots = set(base_roots)
+        for root in base_roots:
+            roots.update(find_project_roots(root))
+
+        self.roots = tuple(sorted(roots))
+        self.files = discover_source_files(tuple(sorted(base_roots)))
 
 
 def _normalise(path: str | Path) -> Path:

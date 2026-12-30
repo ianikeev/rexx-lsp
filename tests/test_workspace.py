@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from rexx_lsp.workspace import (
+    WorkspaceState,
     discover_source_files,
+    file_uri_path,
     find_project_roots,
     infer_workspace_root,
     is_project_root,
@@ -250,3 +252,75 @@ def test_does_not_include_symlinked_source_files(tmp_path):
         pytest.skip("file symlinks are unavailable")
 
     assert discover_source_files(root) == ()
+
+
+def test_workspace_state_empty():
+    state = WorkspaceState()
+
+    state.refresh([])
+
+    assert state.roots == ()
+    assert state.files == ()
+
+
+def test_workspace_state_keeps_explicit_root_without_marker(tmp_path):
+    source = tmp_path / "main.rex"
+    source.write_text("say 'hello'\n")
+
+    state = WorkspaceState()
+    state.refresh([tmp_path])
+
+    assert state.roots == (tmp_path.resolve(),)
+    assert state.files == (source.resolve(),)
+
+
+def test_workspace_state_discovers_nested_projects(tmp_path):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / ".git").mkdir()
+
+    state = WorkspaceState()
+    state.refresh([tmp_path])
+
+    assert tmp_path.resolve() in state.roots
+    assert nested.resolve() in state.roots
+
+
+def test_workspace_state_refresh_removes_old_files(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    first_file = first / "one.rex"
+    second_file = second / "two.rex"
+    first_file.write_text("say 'one'\n")
+    second_file.write_text("say 'two'\n")
+
+    state = WorkspaceState()
+    state.refresh([first, second])
+    assert first_file.resolve() in state.files
+    assert second_file.resolve() in state.files
+
+    state.refresh([second])
+
+    assert first_file.resolve() not in state.files
+    assert second_file.resolve() in state.files
+
+
+def test_file_uri_path_round_trip(tmp_path):
+    source = tmp_path / "file with spaces.rex"
+    source.write_text("say 'hello'\n")
+
+    assert file_uri_path(source.as_uri()) == source.resolve()
+
+
+def test_file_uri_path_decodes_once(tmp_path):
+    source = tmp_path / "file%20name.rex"
+    source.write_text("say 'hello'\n")
+
+    assert file_uri_path(source.as_uri()) == source.resolve()
+
+
+def test_file_uri_path_rejects_non_file_uri():
+    assert file_uri_path("https://example.com/sample.rex") is None
