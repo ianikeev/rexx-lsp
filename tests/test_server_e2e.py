@@ -675,3 +675,115 @@ def test_incremental_ranged_changes_and_versions(server, tmp_path):
     server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
     closed = server.wait_notification("textDocument/publishDiagnostics", uri)
     assert closed["params"]["diagnostics"] == []
+
+
+def test_cross_file_definition(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::routine shared\n"
+        "  return 1\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call shared\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": caller_uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": caller_source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", caller_uri)
+
+    result = server.request("textDocument/definition", {
+        "textDocument": {"uri": caller_uri},
+        "position": {
+            "line": 1,
+            "character": caller_source.splitlines()[1].index("shared"),
+        },
+    })
+
+    assert result, "expected a cross-file definition"
+    assert len(result) == 1
+    assert result[0]["uri"] == library_uri
+    assert result[0]["range"]["start"] == {
+        "line": 0,
+        "character": 10,
+    }
+
+
+def test_cross_file_references(server, tmp_path):
+    library_uri = (tmp_path / "library.rexx").as_uri()
+    caller_uri = (tmp_path / "caller.rexx").as_uri()
+
+    library_source = (
+        "::routine shared\n"
+        "  return 1\n"
+    )
+    caller_source = (
+        "::routine caller\n"
+        "  call shared\n"
+    )
+
+    (tmp_path / "library.rexx").write_text(
+        library_source, encoding="utf-8"
+    )
+    (tmp_path / "caller.rexx").write_text(
+        caller_source, encoding="utf-8"
+    )
+
+    server.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": tmp_path.as_uri(),
+        "capabilities": {},
+    })
+    server.notify("initialized", {})
+
+    server.notify("textDocument/didOpen", {
+        "textDocument": {
+            "uri": caller_uri,
+            "languageId": "rexx",
+            "version": 1,
+            "text": caller_source,
+        }
+    })
+    server.wait_notification("textDocument/publishDiagnostics", caller_uri)
+
+    result = server.request("textDocument/references", {
+        "textDocument": {"uri": caller_uri},
+        "position": {
+            "line": 1,
+            "character": caller_source.splitlines()[1].index("shared"),
+        },
+        "context": {"includeDeclaration": True},
+    })
+
+    assert result, "expected cross-file references"
+
+    locations = {
+        (item["uri"], item["range"]["start"]["line"],
+         item["range"]["start"]["character"])
+        for item in result
+    }
+
+    assert (library_uri, 0, 10) in locations
+    assert (caller_uri, 1, 7) in locations

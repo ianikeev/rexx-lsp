@@ -7,8 +7,17 @@ import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from tree_sitter import Parser, Tree
 from urllib.parse import urlparse
 from urllib.request import url2pathname
+
+from rexx_lsp.semantic import (
+    Reference,
+    SemanticModel,
+    Symbol,
+    build_semantic_model,
+    collect_references,
+)
 
 
 PROJECT_MARKERS = (
@@ -82,6 +91,280 @@ class WorkspaceState:
 
         self.roots = tuple(sorted(roots))
         self.files = discover_source_files(tuple(sorted(base_roots)))
+
+
+@dataclass(frozen=True)
+class IndexedDocument:
+    """Semantic snapshot of one indexed source document."""
+
+    tree: Tree
+    text: str
+    model: SemanticModel
+    references: tuple[Reference, ...]
+
+
+@dataclass(frozen=True)
+class WorkspaceSymbol:
+    """A declaration identified within its source document."""
+
+    uri: str
+    symbol: Symbol
+    owner_class: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolutionResult:
+    """Outcome of resolving a reference within a workspace."""
+
+    status: str
+    name: str
+    candidates: tuple[WorkspaceSymbol, ...] = ()
+
+
+@dataclass
+class WorkspaceIndex:
+    """Document-local semantic models indexed across a workspace."""
+
+    _documents: dict[str, IndexedDocument] = field(default_factory=dict)
+    external_routines: set[str] = field(default_factory=set)
+
+    def update_document(
+        self,
+        uri: str,
+        tree: Tree,
+        text: str,
+    ) -> None:
+        """Build and atomically replace the indexed snapshot for URI."""
+        model = build_semantic_model(tree, text)
+        references = collect_references(tree, text)
+
+        self._documents[uri] = IndexedDocument(
+            tree=tree,
+            text=text,
+            model=model,
+            references=references,
+        )
+
+    def remove_document(self, uri: str) -> None:
+        """Remove all indexed information belonging to URI."""
+        self._documents.pop(uri, None)
+
+    def get_document(self, uri: str) -> IndexedDocument | None:
+        """Return the indexed snapshot for URI, if present."""
+        return self._documents.get(uri)
+
+    def iter_documents(self) -> tuple[tuple[str, IndexedDocument], ...]:
+        """Return a snapshot of all indexed documents."""
+        return tuple(self._documents.items())
+
+    def refresh_files(
+        self,
+        files: Iterable[str | Path],
+        parser: Parser,
+    ) -> None:
+        """Rebuild the index from the supplied disk-backed source files.
+
+        Files that cannot be read are skipped. The existing index is
+        replaced only after all readable files have been processed.
+        """
+        documents: dict[str, IndexedDocument] = {}
+
+        for file_path in sorted({_normalise(path) for path in files}):
+            try:
+                text = file_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+
+            tree = parser.parse(text.encode("utf-8"))
+            model = build_semantic_model(tree, text)
+            references = collect_references(tree, text)
+
+            documents[file_path.as_uri()] = IndexedDocument(
+                tree=tree,
+                text=text,
+                model=model,
+                references=references,
+            )
+
+        self._documents = documents
+
+    def lookup(
+        self,
+        name: str,
+        *,
+        kind: str | None = None,
+        owner_class: str | None = None,
+    ) -> tuple[WorkspaceSymbol, ...]:
+        """Find declarations by name, optionally restricting their kind.
+
+        Matching is case-insensitive. All candidates are returned so callers
+        can distinguish unresolved, unique, and ambiguous results.
+        """
+        wanted_name = name.casefold()
+        wanted_kind = kind.casefold() if kind is not None else None
+        wanted_owner = (
+            owner_class.casefold()
+            if owner_class is not None
+            else None
+        )
+
+        matches: list[WorkspaceSymbol] = []
+
+        for uri, document in self._documents.items():
+            model = document.model
+
+            symbols_by_id = {
+                symbol.id: symbol
+                for symbol in model.symbols
+            }
+            scopes_by_id = {
+                scope.id: scope
+                for scope in model.scopes
+            }
+
+            for symbol in model.symbols:
+                if symbol.name.casefold() != wanted_name:
+                    continue
+
+                if (
+                    wanted_kind is not None
+                    and symbol.kind.casefold() != wanted_kind
+                ):
+                    continue
+
+                scope = scopes_by_id[symbol.scope_id]
+                owning_class = None
+
+                if (
+                    scope.kind == "class"
+                    and scope.owner_symbol_id is not None
+                ):
+                    owner = symbols_by_id.get(scope.owner_symbol_id)
+                    if owner is not None:
+                        owning_class = owner.name
+
+                if wanted_owner is not None:
+                    if (
+                        owning_class is None
+                        or owning_class.casefold() != wanted_owner
+                    ):
+                        continue
+
+                matches.append(
+                    WorkspaceSymbol(
+                        uri=uri,
+                        symbol=symbol,
+                        owner_class=owning_class,
+                    )
+                )
+
+        return tuple(sorted(
+            matches,
+            key=lambda item: (
+                item.uri,
+                item.symbol.declaration.start_byte,
+            ),
+        ))
+
+
+    def resolve_reference(
+        self,
+        uri: str,
+        reference: Reference,
+    ) -> ResolutionResult:
+        """Resolve a reference locally or against workspace declarations.
+
+        Local declarations take precedence over declarations in other
+        documents. Only routine calls and class references are currently
+        resolved across documents.
+        """
+        document = self.get_document(uri)
+        if document is None:
+            return ResolutionResult("unresolved", "")
+
+        source = document.text.encode("utf-8")
+        name = source[
+            reference.range.start_byte:reference.range.end_byte
+        ].decode("utf-8")
+
+        if not name:
+            return ResolutionResult("unresolved", name)
+
+        kinds = {
+            "routine_call": "routine",
+            "class_reference": "class",
+        }
+        kind = kinds.get(reference.role)
+
+        # References with a local symbol identity are already resolved.
+        if reference.symbol_id is not None:
+            symbol = next(
+                (
+                    symbol
+                    for symbol in document.model.symbols
+                    if symbol.id == reference.symbol_id
+                ),
+                None,
+            )
+            if symbol is not None:
+                candidate = WorkspaceSymbol(uri, symbol)
+                return ResolutionResult(
+                    "local",
+                    name,
+                    (candidate,),
+                )
+
+        # Do not infer cross-document label or method resolution without
+        # the additional scope/receiver information those operations need.
+        if kind is None:
+            return ResolutionResult("unresolved", name)
+
+        # Check declarations in the current document first, including
+        # ambiguous declarations that collect_references() leaves unresolved.
+        local_matches = tuple(
+            WorkspaceSymbol(uri, symbol)
+            for symbol in document.model.symbols
+            if (
+                symbol.name.casefold() == name.casefold()
+                and symbol.kind == kind
+            )
+        )
+
+        if len(local_matches) == 1:
+            return ResolutionResult("local", name, local_matches)
+
+        if len(local_matches) > 1:
+            return ResolutionResult("ambiguous", name, local_matches)
+
+        # External classification is explicit, never inferred from absence.
+        if (
+            kind == "routine"
+            and name.casefold()
+            in {item.casefold() for item in self.external_routines}
+        ):
+            return ResolutionResult("external", name)
+
+        workspace_matches = tuple(
+            candidate
+            for candidate in self.lookup(name, kind=kind)
+            if candidate.uri != uri
+        )
+
+        if len(workspace_matches) == 1:
+            return ResolutionResult(
+                "workspace",
+                name,
+                workspace_matches,
+            )
+
+        if len(workspace_matches) > 1:
+            return ResolutionResult(
+                "ambiguous",
+                name,
+                workspace_matches,
+            )
+
+        return ResolutionResult("unresolved", name)
 
 
 def _normalise(path: str | Path) -> Path:

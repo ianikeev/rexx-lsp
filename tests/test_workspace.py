@@ -7,8 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from rexx_lsp.semantic import (
+    Scope,
+    SemanticModel,
+    SourceRange,
+    Symbol,
+)
 from rexx_lsp.workspace import (
     WorkspaceState,
+    WorkspaceIndex,
     discover_source_files,
     file_uri_path,
     find_project_roots,
@@ -324,3 +331,440 @@ def test_file_uri_path_decodes_once(tmp_path):
 
 def test_file_uri_path_rejects_non_file_uri():
     assert file_uri_path("https://example.com/sample.rex") is None
+
+
+def test_workspace_index_lookup_is_case_insensitive(parse):
+    index = WorkspaceIndex()
+    text = "::class Customer\n"
+
+    index.update_document(
+        "file:///project/customer.cls",
+        parse(text),
+        text,
+    )
+
+    result = index.lookup("CUSTOMER", kind="CLASS")
+
+    assert len(result) == 1
+    assert result[0].uri == "file:///project/customer.cls"
+    assert result[0].symbol.name == "Customer"
+
+    document = index.get_document("file:///project/customer.cls")
+    assert document is not None
+    assert document.text == text
+    assert document.tree.root_node.type == "program"
+    assert not document.tree.root_node.has_error
+
+def test_workspace_index_returns_all_duplicate_declarations(parse):
+    index = WorkspaceIndex()
+
+    first_text = "::routine Calculate\nreturn 1\n"
+    second_text = "::routine calculate\nreturn 2\n"
+
+    index.update_document(
+        "file:///project/first.rex",
+        parse(first_text),
+        first_text,
+    )
+    index.update_document(
+        "file:///project/second.rex",
+        parse(second_text),
+        second_text,
+    )
+
+    result = index.lookup("CALCULATE", kind="routine")
+
+    assert len(result) == 2
+    assert {item.uri for item in result} == {
+        "file:///project/first.rex",
+        "file:///project/second.rex",
+    }
+
+
+def test_workspace_index_filters_by_kind(parse):
+    index = WorkspaceIndex()
+
+    text = """\
+::routine Process
+Process:
+  return 1
+"""
+
+    index.update_document(
+        "file:///project/main.rex",
+        parse(text),
+        text,
+    )
+
+    assert len(index.lookup("Process")) == 2
+    assert len(index.lookup("Process", kind="routine")) == 1
+    assert len(index.lookup("Process", kind="label")) == 1
+    assert index.lookup("Process", kind="class") == ()
+
+
+def test_workspace_index_preserves_document_local_symbol_identity(parse):
+    index = WorkspaceIndex()
+
+    text = "::routine Shared\nreturn 1\n"
+
+    index.update_document(
+        "file:///project/first.rex",
+        parse(text),
+        text,
+    )
+    index.update_document(
+        "file:///project/second.rex",
+        parse(text),
+        text,
+    )
+
+    result = index.lookup("Shared", kind="routine")
+
+    assert len(result) == 2
+    assert result[0].symbol.id == result[1].symbol.id
+    assert result[0].uri != result[1].uri
+
+
+def test_workspace_index_replacing_document_removes_old_declarations(parse):
+    index = WorkspaceIndex()
+
+    uri = "file:///project/main.rex"
+
+    old_text = "::routine OldName\nreturn 1\n"
+    new_text = "::routine NewName\nreturn 2\n"
+
+    index.update_document(uri, parse(old_text), old_text)
+    index.update_document(uri, parse(new_text), new_text)
+
+    assert index.lookup("OldName") == ()
+    assert len(index.lookup("NewName")) == 1
+
+    document = index.get_document(uri)
+    assert document is not None
+    assert document.text == new_text
+
+
+def test_workspace_index_removing_document_removes_declarations(parse):
+    index = WorkspaceIndex()
+    uri = "file:///project/main.rex"
+
+    text = "::routine Calculate\nreturn 1\n"
+    index.update_document(uri, parse(text), text)
+
+    index.remove_document(uri)
+
+    assert index.lookup("Calculate") == ()
+    assert index.get_document(uri) is None
+
+
+def test_workspace_index_remove_unknown_document_is_harmless():
+    index = WorkspaceIndex()
+
+    index.remove_document("file:///project/missing.rex")
+
+    assert index.lookup("Anything") == ()
+
+
+def test_workspace_index_lookup_includes_owning_class(parse):
+    index = WorkspaceIndex()
+
+    text = """\
+::class "Customer" public
+::method Save
+  return 1
+"""
+
+    index.update_document(
+        "file:///project/customer.cls",
+        parse(text),
+        text,
+    )
+
+    result = index.lookup("save", kind="method")
+
+    assert len(result) == 1
+    assert result[0].owner_class == "Customer"
+
+    assert len(
+        index.lookup("Save", kind="method", owner_class="CUSTOMER")
+    ) == 1
+
+    assert index.lookup(
+        "Save", kind="method", owner_class="Account"
+    ) == ()
+
+
+def test_workspace_index_refresh_files_indexes_disk_documents(
+    tmp_path, parse
+):
+    from tree_sitter import Parser
+    from rexx_lsp.grammar import load_language
+
+    first = tmp_path / "first.rex"
+    second = tmp_path / "second.cls"
+
+    first.write_text("::routine Calculate\nreturn 1\n", encoding="utf-8")
+    second.write_text("::class Customer\n", encoding="utf-8")
+
+    index = WorkspaceIndex()
+    parser = Parser(load_language())
+
+    index.refresh_files([first, second], parser)
+
+    assert len(index.lookup("Calculate", kind="routine")) == 1
+    assert len(index.lookup("Customer", kind="class")) == 1
+    assert index.get_document(first.as_uri()) is not None
+    assert index.get_document(second.as_uri()) is not None
+
+
+def test_workspace_index_refresh_files_removes_stale_documents(
+    tmp_path, parse
+):
+    from tree_sitter import Parser
+    from rexx_lsp.grammar import load_language
+
+    first = tmp_path / "first.rex"
+    second = tmp_path / "second.rex"
+
+    first.write_text("::routine First\nreturn 1\n", encoding="utf-8")
+    second.write_text("::routine Second\nreturn 2\n", encoding="utf-8")
+
+    index = WorkspaceIndex()
+    parser = Parser(load_language())
+
+    index.refresh_files([first, second], parser)
+    index.refresh_files([second], parser)
+
+    assert index.lookup("First") == ()
+    assert len(index.lookup("Second")) == 1
+    assert index.get_document(first.as_uri()) is None
+
+
+def test_workspace_index_refresh_files_skips_unreadable_files(
+    tmp_path,
+):
+    from tree_sitter import Parser
+    from rexx_lsp.grammar import load_language
+
+    valid = tmp_path / "valid.rex"
+    invalid = tmp_path / "invalid.rex"
+
+    valid.write_text("::routine Valid\nreturn 1\n", encoding="utf-8")
+    invalid.write_bytes(b"\xff\xfe")
+
+    index = WorkspaceIndex()
+    parser = Parser(load_language())
+
+    index.refresh_files([valid, invalid], parser)
+
+    assert len(index.lookup("Valid")) == 1
+    assert index.get_document(invalid.as_uri()) is None
+
+
+def test_workspace_index_open_buffer_overrides_disk(tmp_path, parse):
+    from tree_sitter import Parser
+    from rexx_lsp.grammar import load_language
+
+    path = tmp_path / "main.rex"
+    disk_text = "::routine SavedVersion\nreturn 1\n"
+    buffer_text = "::routine UnsavedVersion\nreturn 2\n"
+
+    path.write_text(disk_text, encoding="utf-8")
+
+    index = WorkspaceIndex()
+    parser = Parser(load_language())
+    index.refresh_files([path], parser)
+
+    index.update_document(
+        path.as_uri(),
+        parse(buffer_text),
+        buffer_text,
+    )
+
+    assert index.lookup("SavedVersion") == ()
+    assert len(index.lookup("UnsavedVersion", kind="routine")) == 1
+
+    document = index.get_document(path.as_uri())
+    assert document is not None
+    assert document.text == buffer_text
+
+
+def test_workspace_index_restores_disk_version_after_close(tmp_path, parse):
+    from tree_sitter import Parser
+    from rexx_lsp.grammar import load_language
+
+    path = tmp_path / "main.rex"
+    disk_text = "::routine SavedVersion\nreturn 1\n"
+    buffer_text = "::routine UnsavedVersion\nreturn 2\n"
+
+    path.write_text(disk_text, encoding="utf-8")
+
+    index = WorkspaceIndex()
+    parser = Parser(load_language())
+    index.refresh_files([path], parser)
+
+    # Opening and editing the document replaces its disk snapshot.
+    index.update_document(
+        path.as_uri(),
+        parse(buffer_text),
+        buffer_text,
+    )
+
+    # Closing restores the contents currently saved on disk.
+    restored_text = path.read_text(encoding="utf-8")
+    index.update_document(
+        path.as_uri(),
+        parse(restored_text),
+        restored_text,
+    )
+
+    assert index.lookup("UnsavedVersion") == ()
+    assert len(index.lookup("SavedVersion", kind="routine")) == 1
+
+    document = index.get_document(path.as_uri())
+    assert document is not None
+    assert document.text == disk_text
+
+
+def test_workspace_index_resolves_routine_in_another_document(
+    tmp_path, parse
+):
+    declaration_uri = (tmp_path / "library.rex").as_uri()
+    caller_uri = (tmp_path / "main.rex").as_uri()
+
+    declaration_text = "::routine Helper\nreturn 1\n"
+    caller_text = "::routine Main\ncall helper\n"
+
+    index = WorkspaceIndex()
+    index.update_document(
+        declaration_uri,
+        parse(declaration_text),
+        declaration_text,
+    )
+    index.update_document(
+        caller_uri,
+        parse(caller_text),
+        caller_text,
+    )
+
+    reference = index.get_document(caller_uri).references[0]
+    result = index.resolve_reference(caller_uri, reference)
+
+    assert result.status == "workspace"
+    assert result.name == "helper"
+    assert len(result.candidates) == 1
+    assert result.candidates[0].uri == declaration_uri
+
+
+def test_workspace_index_resolves_class_in_another_document(
+    tmp_path, parse
+):
+    declaration_uri = (tmp_path / "classes.rex").as_uri()
+    caller_uri = (tmp_path / "main.rex").as_uri()
+
+    declaration_text = "::class BuildConfig\n"
+    caller_text = "::routine Main\nconfig = .BuildConfig~new()\n"
+
+    index = WorkspaceIndex()
+    index.update_document(
+        declaration_uri,
+        parse(declaration_text),
+        declaration_text,
+    )
+    index.update_document(
+        caller_uri,
+        parse(caller_text),
+        caller_text,
+    )
+
+    reference = next(
+        ref for ref in index.get_document(caller_uri).references
+        if ref.role == "class_reference"
+    )
+    result = index.resolve_reference(caller_uri, reference)
+
+    assert result.status == "workspace"
+    assert result.name == "BuildConfig"
+    assert result.candidates[0].uri == declaration_uri
+
+
+def test_workspace_index_prefers_local_routine(
+    tmp_path, parse
+):
+    local_uri = (tmp_path / "main.rex").as_uri()
+    other_uri = (tmp_path / "library.rex").as_uri()
+
+    local_text = "::routine Helper\nreturn 1\n::routine Main\ncall helper\n"
+    other_text = "::routine Helper\nreturn 2\n"
+
+    index = WorkspaceIndex()
+    index.update_document(local_uri, parse(local_text), local_text)
+    index.update_document(other_uri, parse(other_text), other_text)
+
+    reference = next(
+        ref for ref in index.get_document(local_uri).references
+        if ref.role == "routine_call"
+    )
+    result = index.resolve_reference(local_uri, reference)
+
+    assert result.status == "local"
+    assert result.candidates[0].uri == local_uri
+
+
+def test_workspace_index_reports_ambiguous_workspace_routines(
+    tmp_path, parse
+):
+    caller_uri = (tmp_path / "main.rex").as_uri()
+    first_uri = (tmp_path / "first.rex").as_uri()
+    second_uri = (tmp_path / "second.rex").as_uri()
+
+    caller_text = "::routine Main\ncall Helper\n"
+    declaration_text = "::routine Helper\nreturn 1\n"
+
+    index = WorkspaceIndex()
+    index.update_document(caller_uri, parse(caller_text), caller_text)
+    index.update_document(first_uri, parse(declaration_text), declaration_text)
+    index.update_document(second_uri, parse(declaration_text), declaration_text)
+
+    reference = index.get_document(caller_uri).references[0]
+    result = index.resolve_reference(caller_uri, reference)
+
+    assert result.status == "ambiguous"
+    assert len(result.candidates) == 2
+
+
+def test_workspace_index_leaves_unknown_routine_unresolved(
+    tmp_path, parse
+):
+    uri = (tmp_path / "main.rex").as_uri()
+    text = "::routine Main\ncall Missing\n"
+
+    index = WorkspaceIndex()
+    index.update_document(uri, parse(text), text)
+
+    result = index.resolve_reference(
+        uri,
+        index.get_document(uri).references[0],
+    )
+
+    assert result.status == "unresolved"
+    assert result.name == "Missing"
+
+
+def test_workspace_index_classifies_explicit_external_routine(
+    tmp_path, parse
+):
+    uri = (tmp_path / "main.rex").as_uri()
+    text = "::routine Main\ncall ExternalHelper\n"
+
+    index = WorkspaceIndex(
+        external_routines={"externalhelper"},
+    )
+    index.update_document(uri, parse(text), text)
+
+    result = index.resolve_reference(
+        uri,
+        index.get_document(uri).references[0],
+    )
+
+    assert result.status == "external"
