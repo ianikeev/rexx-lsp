@@ -14,6 +14,7 @@ from urllib.request import url2pathname
 from rexx_lsp.semantic import (
     Reference,
     SemanticModel,
+    SourceRange,
     Symbol,
     build_semantic_model,
     collect_references,
@@ -92,6 +93,75 @@ class WorkspaceState:
         self.roots = tuple(sorted(roots))
         self.files = discover_source_files(tuple(sorted(base_roots)))
 
+@dataclass(frozen=True)
+class PackageDependency:
+    """A package or library required by a source document."""
+
+    name: str
+    kind: str
+    namespace: str | None
+    source_range: SourceRange
+
+
+def extract_package_dependencies(
+    tree: Tree,
+    text: str,
+) -> tuple[PackageDependency, ...]:
+    """Extract package dependencies declared by ::REQUIRES directives."""
+    dependencies: list[PackageDependency] = []
+
+    for node in tree.root_node.named_children:
+        if node.type != "requires_directive":
+            continue
+
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            continue
+
+        kind = "package"
+        namespace = None
+
+        for index, child in enumerate(node.children):
+            if child.type == "LIBRARY":
+                kind = "library"
+                break
+
+            if child.type == "NAMESPACE":
+                kind = "namespace"
+                namespace_node = next(
+                    (
+                        candidate
+                        for candidate in node.children[index + 1:]
+                        if candidate.is_named
+                    ),
+                    None,
+                )
+                if namespace_node is not None:
+                    namespace = namespace_node.text.decode("utf-8")
+                break
+
+        dependencies.append(
+            PackageDependency(
+                name=name_node.text.decode("utf-8"),
+                kind=kind,
+                namespace=namespace,
+                source_range=SourceRange(
+                    start_byte=node.start_byte,
+                    end_byte=node.end_byte,
+                    start_point=(
+                        node.start_point.row,
+                        node.start_point.column,
+                    ),
+                    end_point=(
+                        node.end_point.row,
+                        node.end_point.column,
+                    ),
+                ),
+            )
+        )
+
+    return tuple(dependencies)
+
 
 @dataclass(frozen=True)
 class IndexedDocument:
@@ -101,6 +171,7 @@ class IndexedDocument:
     text: str
     model: SemanticModel
     references: tuple[Reference, ...]
+    dependencies: tuple[PackageDependency, ...]
 
 
 @dataclass(frozen=True)
@@ -137,12 +208,14 @@ class WorkspaceIndex:
         """Build and atomically replace the indexed snapshot for URI."""
         model = build_semantic_model(tree, text)
         references = collect_references(tree, text)
+        dependencies = extract_package_dependencies(tree, text)
 
         self._documents[uri] = IndexedDocument(
             tree=tree,
             text=text,
             model=model,
             references=references,
+            dependencies=dependencies,
         )
 
     def remove_document(self, uri: str) -> None:
@@ -220,12 +293,14 @@ class WorkspaceIndex:
             tree = parser.parse(text.encode("utf-8"))
             model = build_semantic_model(tree, text)
             references = collect_references(tree, text)
+            dependencies = extract_package_dependencies(tree, text)
 
             documents[file_path.as_uri()] = IndexedDocument(
                 tree=tree,
                 text=text,
                 model=model,
                 references=references,
+                dependencies=dependencies,
             )
 
         self._documents = documents

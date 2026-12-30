@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tree_sitter import Parser
 
 import pytest
 
+from rexx_lsp.grammar import load_language
 from rexx_lsp.semantic import (
     Scope,
     SemanticModel,
@@ -17,6 +19,7 @@ from rexx_lsp.workspace import (
     WorkspaceState,
     WorkspaceIndex,
     discover_source_files,
+    extract_package_dependencies,
     file_uri_path,
     find_project_roots,
     infer_workspace_root,
@@ -828,4 +831,73 @@ def test_workspace_index_iter_symbols(parse):
         ("Account", "class", None),
         ("calculate", "method", "Account"),
         ("helper", "routine", None),
+    ]
+
+
+def test_extracts_package_dependencies(parse):
+    text = (
+        "::requires mypkg\n"
+        "::requires mylib library\n"
+        "::requires other namespace myns\n"
+    )
+
+    dependencies = extract_package_dependencies(parse(text), text)
+
+    assert [
+        (item.name, item.kind, item.namespace)
+        for item in dependencies
+    ] == [
+        ("mypkg", "package", None),
+        ("mylib", "library", None),
+        ("other", "namespace", "myns"),
+    ]
+
+    for item in dependencies:
+        directive = text.encode("utf-8")[
+            item.source_range.start_byte:item.source_range.end_byte
+        ]
+        assert directive.startswith(b"::requires")
+
+
+def test_extract_package_dependencies_without_requires(parse):
+    text = "say 'hello'\n"
+
+    assert extract_package_dependencies(parse(text), text) == ()
+
+
+def test_workspace_index_stores_package_dependencies(parse):
+    text = "::requires mylib library\n"
+    index = WorkspaceIndex()
+
+    index.update_document("file:///project/main.rexx", parse(text), text)
+
+    document = index.get_document("file:///project/main.rexx")
+    assert document is not None
+    assert [
+        (item.name, item.kind, item.namespace)
+        for item in document.dependencies
+    ] == [("mylib", "library", None)]
+
+
+def test_refresh_files_stores_package_dependencies(tmp_path, parse):
+    source = tmp_path / "main.rexx"
+    source.write_text(
+        "::requires mylib library\n"
+        "::requires other namespace myns\n",
+        encoding="utf-8",
+    )
+
+    parser = Parser(load_language())
+    index = WorkspaceIndex()
+
+    index.refresh_files([source], parser)
+
+    document = index.get_document(source.resolve().as_uri())
+    assert document is not None
+    assert [
+        (item.name, item.kind, item.namespace)
+        for item in document.dependencies
+    ] == [
+        ("mylib", "library", None),
+        ("other", "namespace", "myns"),
     ]
