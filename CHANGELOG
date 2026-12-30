@@ -1,3 +1,23 @@
+v0.5.0:
+
+- Workspace root discovery, including nested project roots and source-file discovery.
+- Workspace-wide declaration and reference indexing.
+- Workspace symbol search.
+- Cross-file definition and reference navigation.
+- Cross-file symbol rename.
+- Extraction and inventory of `::REQUIRES` package and library dependencies.
+- Explicit handling of local, workspace, external, unresolved, and ambiguous references.
+- Regression coverage for workspace indexing, lifecycle, navigation, rename, and dependency extraction.
+
+v0.4.0:
+
+- Context-aware completion suggestions for document symbols.
+- Hover information showing document symbol declarations.
+- Document highlights for symbol occurrences.
+- Signature help for routine calls.
+- Semantic tokens for syntax and resolved symbols.
+- Regression coverage for editor intelligence and semantic-token support.
+
 v0.3.0:
 
 - Semantic model for declarations, symbols, and scopes.
