@@ -35,6 +35,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Regina binary to use with --regina-check (default: regina)",
     )
     parser.add_argument(
+        "--oorexx-check", action="store_true",
+        help="also run 'rexxc -s' on save for ooRexx files "
+             "(the compiler must be on PATH)",
+    )
+    parser.add_argument(
+        "--oorexx-path", default="rexxc", metavar="PROG",
+        help="ooRexx compiler binary to use with --oorexx-check "
+             "(default: rexxc)",
+    )
+    parser.add_argument(
         "--tcp", action="store_true",
         help="serve over TCP instead of stdio",
     )
@@ -47,7 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     server = create_server(
         regina_check=args.regina_check,
         regina_path=args.regina_path,
+        oorexx_check=args.oorexx_check,
+        oorexx_path=args.oorexx_path,
     )
+
     if args.tcp:
         server.start_tcp(args.host, args.port)
     else:

@@ -616,6 +616,54 @@ def test_regina_check_on_save(tmp_path):
         lsp.close()
 
 
+@pytest.mark.skipif(shutil.which("rexxc") is None, reason="rexxc not on PATH")
+def test_oorexx_check_on_save(tmp_path):
+    """--oorexx-check: didSave adds ooRexx diagnostics and clears them
+    after the source is corrected."""
+    lsp = LspProcess(extra_args=("--oorexx-check",))
+    try:
+        lsp.request("initialize", {
+            "processId": os.getpid(), "rootUri": None, "capabilities": {},
+        })
+        lsp.notify("initialized", {})
+
+        uri = (tmp_path / "invalid.rex").as_uri()
+        lsp.notify("textDocument/didOpen", {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "rexx",
+                "version": 1,
+                "text": "::routine\n  say 'invalid'\n",
+            }
+        })
+        lsp.wait_notification("textDocument/publishDiagnostics", uri)
+
+        lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+        msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
+        assert any(
+            d.get("source") == "oorexx"
+            for d in msg["params"]["diagnostics"]
+        )
+
+        # Correct the source and save again: the old ooRexx diagnostic
+        # must be replaced, not retained.
+        lsp.notify("textDocument/didChange", {
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{
+                "text": '::routine hello\n  say "hello"\n',
+            }],
+        })
+        lsp.wait_notification("textDocument/publishDiagnostics", uri)
+
+        lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+        msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
+        assert not any(
+            d.get("source") == "oorexx"
+            for d in msg["params"]["diagnostics"]
+        )
+    finally:
+        lsp.close()
+
 
 def test_incremental_ranged_changes_and_versions(server, tmp_path):
     """Ranged edits (including UTF-16 positions) keep tree and source aligned."""

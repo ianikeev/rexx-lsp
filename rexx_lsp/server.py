@@ -22,6 +22,7 @@ from rexx_lsp import(
     completion,
     formatting,
     hover,
+    oorexx,
     regina,
     workspace,
 )
@@ -49,6 +50,8 @@ def create_server(
     regina_check: bool = False,
     regina_path: str = "regina",
     language: Language | None = None,
+    oorexx_check: bool = False,
+    oorexx_path: str = "rexxc",
 ) -> LanguageServer:
     """Build the server instance (dependency-injected for tests)."""
     if language is None:
@@ -322,15 +325,28 @@ def create_server(
         update_open_document_index(uri, st)
 
         diags = analysis.collect_diagnostics(st.tree, st.text)
+        lines = analysis._Lines(st.text)
+
         if regina_check:
             interpreter_diags = regina.run_check(st.text, regina_path)
             for line_no, message in interpreter_diags:
                 diags.append(types.Diagnostic(
-                    range=analysis._Lines(st.text).line_range(line_no),
+                    range=lines.line_range(line_no),
                     message=message,
                     severity=types.DiagnosticSeverity.Error,
                     source="regina",
                 ))
+
+        if oorexx_check:
+            interpreter_diags = oorexx.run_check(st.text, oorexx_path)
+            for line_no, message in interpreter_diags:
+                diags.append(types.Diagnostic(
+                    range=lines.line_range(line_no),
+                    message=message,
+                    severity=types.DiagnosticSeverity.Error,
+                    source="oorexx",
+                ))
+
         publish(ls, uri, diags, version=st.version)
 
     @server.feature(types.TEXT_DOCUMENT_DID_CLOSE)
