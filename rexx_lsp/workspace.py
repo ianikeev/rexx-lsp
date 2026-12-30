@@ -18,6 +18,7 @@ from rexx_lsp.semantic import (
     Symbol,
     build_semantic_model,
     collect_references,
+    directive_name,
 )
 
 
@@ -103,6 +104,14 @@ class PackageDependency:
     source_range: SourceRange
 
 
+@dataclass(frozen=True)
+class WorkspaceSource:
+    """A source file and its declared package dependencies."""
+
+    uri: str
+    dependencies: tuple[PackageDependency, ...]
+
+
 def extract_package_dependencies(
     tree: Tree,
     text: str,
@@ -114,8 +123,8 @@ def extract_package_dependencies(
         if node.type != "requires_directive":
             continue
 
-        name_node = node.child_by_field_name("name")
-        if name_node is None:
+        name = directive_name(node, text)
+        if name is None:
             continue
 
         kind = "package"
@@ -127,7 +136,7 @@ def extract_package_dependencies(
                 break
 
             if child.type == "NAMESPACE":
-                kind = "namespace"
+                kind = "package"
                 namespace_node = next(
                     (
                         candidate
@@ -142,7 +151,7 @@ def extract_package_dependencies(
 
         dependencies.append(
             PackageDependency(
-                name=name_node.text.decode("utf-8"),
+                name=name,
                 kind=kind,
                 namespace=namespace,
                 source_range=SourceRange(
@@ -229,6 +238,13 @@ class WorkspaceIndex:
     def iter_documents(self) -> tuple[tuple[str, IndexedDocument], ...]:
         """Return a snapshot of all indexed documents."""
         return tuple(self._documents.items())
+
+    def source_inventory(self) -> tuple[WorkspaceSource, ...]:
+        """Return all indexed sources and their package dependencies."""
+        return tuple(
+            WorkspaceSource(uri=uri, dependencies=document.dependencies)
+            for uri, document in sorted(self._documents.items())
+        )
 
     def iter_symbols(self) -> tuple[WorkspaceSymbol, ...]:
         """Return all declarations indexed across the workspace."""

@@ -834,27 +834,31 @@ def test_workspace_index_iter_symbols(parse):
     ]
 
 
-def test_extracts_package_dependencies(parse):
+def test_extract_package_dependencies(parse):
     text = (
         "::requires mypkg\n"
         "::requires mylib library\n"
-        "::requires other namespace myns\n"
+        "::requires app namespace myns\n"
+        '::requires "shared/common.rexx"\n'
+        "::requires 'shared/utils.rexx'\n"
     )
 
     dependencies = extract_package_dependencies(parse(text), text)
 
     assert [
-        (item.name, item.kind, item.namespace)
-        for item in dependencies
+        (dependency.name, dependency.kind, dependency.namespace)
+        for dependency in dependencies
     ] == [
         ("mypkg", "package", None),
         ("mylib", "library", None),
-        ("other", "namespace", "myns"),
+        ("app", "package", "myns"),
+        ("shared/common.rexx", "package", None),
+        ("shared/utils.rexx", "package", None),
     ]
-
-    for item in dependencies:
+    for dependency in dependencies:
         directive = text.encode("utf-8")[
-            item.source_range.start_byte:item.source_range.end_byte
+            dependency.source_range.start_byte:
+            dependency.source_range.end_byte
         ]
         assert directive.startswith(b"::requires")
 
@@ -899,5 +903,46 @@ def test_refresh_files_stores_package_dependencies(tmp_path, parse):
         for item in document.dependencies
     ] == [
         ("mylib", "library", None),
-        ("other", "namespace", "myns"),
+        ("other", "package", "myns"),
     ]
+
+
+def test_workspace_index_source_inventory(parse):
+    index = WorkspaceIndex()
+
+    second_uri = "file:///project/second.rexx"
+    first_uri = "file:///project/first.rexx"
+
+    index.update_document(
+        second_uri,
+        parse("::requires library LIBRARY\n"),
+        "::requires library LIBRARY\n",
+    )
+    index.update_document(
+        first_uri,
+        parse("::requires common\n"),
+        "::requires common\n",
+    )
+
+    inventory = index.source_inventory()
+
+    assert [source.uri for source in inventory] == [
+        first_uri,
+        second_uri,
+    ]
+
+    assert [
+        (dependency.name, dependency.kind)
+        for dependency in inventory[0].dependencies
+    ] == [("common", "package")]
+
+    assert [
+        (dependency.name, dependency.kind)
+        for dependency in inventory[1].dependencies
+    ] == [("library", "library")]
+
+    index.remove_document(first_uri)
+
+    assert [
+        source.uri for source in index.source_inventory()
+    ] == [second_uri]

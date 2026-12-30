@@ -12,6 +12,26 @@ from dataclasses import dataclass
 
 from tree_sitter import Node, Tree
 
+def directive_name(node: Node, text: str) -> str | None:
+    """Return a directive's name, with surrounding string quotes removed."""
+    name_node = node.child_by_field_name("name")
+    if name_node is None:
+        return None
+
+    raw = text.encode("utf-8")[
+        name_node.start_byte:name_node.end_byte
+    ].decode("utf-8")
+
+    if (
+        name_node.type == "string"
+        and len(raw) >= 2
+        and raw[0] == raw[-1]
+        and raw[0] in "'\""
+    ):
+        raw = raw[1:-1]
+
+    return raw or None
+
 type SymbolId = str
 type ScopeId = str
 
@@ -197,20 +217,8 @@ def _declaration_name(node, text: str) -> tuple[str, SourceRange] | None:
     if name_node is None:
         return None
 
-    source = text.encode("utf-8")
-    name = source[name_node.start_byte:name_node.end_byte].decode("utf-8")
-
-    # Match analysis._directive_name(): string directive names are
-    # represented with their surrounding quotes in the syntax tree.
-    if (
-        name_node.type == "string"
-        and len(name) >= 2
-        and name[0] == name[-1]
-        and name[0] in "'\""
-    ):
-        name = name[1:-1]
-
-    if not name:
+    name = directive_name(node, text)
+    if name is None:
         return None
 
     return name, _source_range(name_node)
