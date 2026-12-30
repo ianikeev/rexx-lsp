@@ -352,6 +352,50 @@ def create_server(
         st = state.get(uri) or parse_doc(ls, uri)
         return analysis.document_symbols(st.tree, st.text)
 
+    @server.feature(types.WORKSPACE_SYMBOL)
+    def workspace_symbols(
+        ls: LanguageServer,
+        params: types.WorkspaceSymbolParams,
+    ):
+        query = params.query.casefold()
+        symbol_kinds = {
+            label: kind
+            for _, (kind, label) in analysis.SYMBOL_KINDS.items()
+        }
+
+        results = []
+
+        for item in workspace_index.iter_symbols():
+            symbol = item.symbol
+
+            if query and query not in symbol.name.casefold():
+                continue
+
+            kind = symbol_kinds.get(symbol.kind)
+            if kind is None:
+                continue
+
+            document = workspace_index.get_document(item.uri)
+            if document is None:
+                continue
+
+            results.append(
+                types.SymbolInformation(
+                    name=symbol.name,
+                    kind=kind,
+                    location=types.Location(
+                        uri=item.uri,
+                        range=analysis._Lines(document.text).range(
+                            symbol.declaration.start_point,
+                            symbol.declaration.end_point,
+                        ),
+                    ),
+                    container_name=item.owner_class,
+                )
+            )
+
+        return results
+
     @server.feature(types.TEXT_DOCUMENT_DEFINITION)
     def definition(ls: LanguageServer, params: types.DefinitionParams):
         uri = params.text_document.uri

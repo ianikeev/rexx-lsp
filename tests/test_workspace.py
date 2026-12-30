@@ -801,3 +801,31 @@ def test_workspace_index_prefers_workspace_routine_over_external(parse):
     assert result.status == "workspace"
     assert len(result.candidates) == 1
     assert result.candidates[0].uri == "file:///project/library.rexx"
+
+
+def test_workspace_index_iter_symbols(parse):
+    index = WorkspaceIndex()
+
+    library_uri = "file:///project/library.rexx"
+    library_text = (
+        "::class Account\n"
+        "::method calculate\n"
+        "::routine helper\n"
+    )
+
+    index.update_document(
+        library_uri,
+        parse(library_text),
+        library_text,
+    )
+
+    symbols = index.iter_symbols()
+
+    assert [
+        (item.symbol.name, item.symbol.kind, item.owner_class)
+        for item in symbols
+    ] == [
+        ("Account", "class", None),
+        ("calculate", "method", "Account"),
+        ("helper", "routine", None),
+    ]

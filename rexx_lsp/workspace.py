@@ -157,6 +157,48 @@ class WorkspaceIndex:
         """Return a snapshot of all indexed documents."""
         return tuple(self._documents.items())
 
+    def iter_symbols(self) -> tuple[WorkspaceSymbol, ...]:
+        """Return all declarations indexed across the workspace."""
+        matches: list[WorkspaceSymbol] = []
+
+        for uri, document in self._documents.items():
+            symbols_by_id = {
+                symbol.id: symbol
+                for symbol in document.model.symbols
+            }
+            scopes_by_id = {
+                scope.id: scope
+                for scope in document.model.scopes
+            }
+
+            for symbol in document.model.symbols:
+                scope = scopes_by_id[symbol.scope_id]
+                owner_class = None
+
+                if (
+                    scope.kind == "class"
+                    and scope.owner_symbol_id is not None
+                ):
+                    owner = symbols_by_id.get(scope.owner_symbol_id)
+                    if owner is not None:
+                        owner_class = owner.name
+
+                matches.append(
+                    WorkspaceSymbol(
+                        uri=uri,
+                        symbol=symbol,
+                        owner_class=owner_class,
+                    )
+                )
+
+        return tuple(sorted(
+            matches,
+            key=lambda item: (
+                item.uri,
+                item.symbol.declaration.start_byte,
+            ),
+        ))
+
     def refresh_files(
         self,
         files: Iterable[str | Path],
