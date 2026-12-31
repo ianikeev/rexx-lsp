@@ -567,8 +567,9 @@ def test_diagnostics_after_erroring_edit(server, tmp_path):
 
 @pytest.mark.skipif(shutil.which("regina") is None, reason="regina not on PATH")
 def test_regina_check_on_save(tmp_path):
-    """--regina-check: didSave adds interpreter diagnostics for classic
-    Rexx and stays silent for ooRexx files."""
+    """--regina-check: didSave adds Regina diagnostics for classic Rexx,
+    preserves Tree-sitter diagnostics, replaces stale diagnostics, and
+    skips ooRexx files."""
     lsp = LspProcess(extra_args=("--regina-check",))
     try:
         lsp.request("initialize", {
@@ -576,20 +577,33 @@ def test_regina_check_on_save(tmp_path):
         })
         lsp.notify("initialized", {})
 
-        # classic Rexx with a deliberate syntax error: `if then`
+        # Classic Rexx with a deliberate syntax error.
         uri = (tmp_path / "classic.rex").as_uri()
         lsp.notify("textDocument/didOpen", {
-            "textDocument": {"uri": uri, "languageId": "rexx", "version": 1,
-                             "text": "nonsense = 1\nif then\nsay 2\n"}
+            "textDocument": {
+                "uri": uri,
+                "languageId": "rexx",
+                "version": 1,
+                "text": "nonsense = 1\nif then\nsay 2\n",
+            }
         })
         lsp.wait_notification("textDocument/publishDiagnostics", uri)
+
         lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
         msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
-        assert any(d.get("source") == "regina"
-                   for d in msg["params"]["diagnostics"])
+        diagnostics = msg["params"]["diagnostics"]
 
-        # Fix the source and save again: the old Regina diagnostic
-        # must be replaced, not retained.
+        regina_diags = [
+            d for d in diagnostics if d.get("source") == "regina"
+        ]
+        assert len(regina_diags) == 1
+        assert regina_diags[0]["range"] == {
+            "start": {"line": 1, "character": 0},
+            "end": {"line": 1, "character": 7},
+        }
+        assert any(d.get("source") == "rexx-lsp" for d in diagnostics)
+
+        # Fix the source and save again: both diagnostic sources must clear.
         lsp.notify("textDocument/didChange", {
             "textDocument": {"uri": uri, "version": 2},
             "contentChanges": [{"text": "say 2\n"}],
@@ -598,20 +612,30 @@ def test_regina_check_on_save(tmp_path):
 
         lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
         msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
-        assert not any(d.get("source") == "regina"
-                       for d in msg["params"]["diagnostics"])
+        diagnostics = msg["params"]["diagnostics"]
 
-        # an ooRexx file: Regina cannot parse it — the oracle is skipped
+        assert not any(d.get("source") == "regina" for d in diagnostics)
+        assert not any(d.get("source") == "rexx-lsp" for d in diagnostics)
+
+        # An ooRexx file: Regina must skip interpreter validation.
         uri2 = (tmp_path / "oo.cls.rex").as_uri()
         lsp.notify("textDocument/didOpen", {
-            "textDocument": {"uri": uri2, "languageId": "rexx", "version": 1,
-                             "text": '::class "A"\n::method init\nreturn\n'}
+            "textDocument": {
+                "uri": uri2,
+                "languageId": "rexx",
+                "version": 1,
+                "text": '::class "A"\n::method init\nreturn\n',
+            }
         })
         lsp.wait_notification("textDocument/publishDiagnostics", uri2)
+
         lsp.notify("textDocument/didSave", {"textDocument": {"uri": uri2}})
         msg = lsp.wait_notification("textDocument/publishDiagnostics", uri2)
-        assert not any(d.get("source") == "regina"
-                       for d in msg["params"]["diagnostics"])
+
+        assert not any(
+            d.get("source") == "regina"
+            for d in msg["params"]["diagnostics"]
+        )
     finally:
         lsp.close()
 
@@ -644,6 +668,19 @@ def test_oorexx_check_on_save(tmp_path):
             d.get("source") == "oorexx"
             for d in msg["params"]["diagnostics"]
         )
+        oorexx_diags = [
+            d for d in msg["params"]["diagnostics"]
+            if d.get("source") == "oorexx"
+        ]
+        assert len(oorexx_diags) == 1
+        assert oorexx_diags[0]["range"] == {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 9},
+        }
+        assert any(
+            d.get("source") == "rexx-lsp"
+            for d in msg["params"]["diagnostics"]
+        )
 
         # Correct the source and save again: the old ooRexx diagnostic
         # must be replaced, not retained.
@@ -659,6 +696,10 @@ def test_oorexx_check_on_save(tmp_path):
         msg = lsp.wait_notification("textDocument/publishDiagnostics", uri)
         assert not any(
             d.get("source") == "oorexx"
+            for d in msg["params"]["diagnostics"]
+        )
+        assert not any(
+            d.get("source") == "rexx-lsp"
             for d in msg["params"]["diagnostics"]
         )
     finally:

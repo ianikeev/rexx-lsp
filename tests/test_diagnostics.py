@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from rexx_lsp import analysis
 from rexx_lsp.analysis import collect_diagnostics
 
 
@@ -165,3 +166,34 @@ def test_incomplete_parenthesized_expression_reports_missing_token(parse):
         d.code == "missing-token" and d.message == "Expected ')'."
         for d in diags
     )
+
+
+def test_interpreter_line_range_uses_utf16_with_non_bmp_characters():
+    lines = analysis._Lines("say 'x'\nsay '😀'\n")
+
+    result = lines.line_range(2)
+
+    # Interpreter line 2 maps to LSP line 1.
+    assert result.start.line == 1
+    assert result.start.character == 0
+
+    # The emoji occupies two UTF-16 code units.
+    # "say '" + emoji + "'" = 5 + 2 + 1 = 8.
+    assert result.end.line == 1
+    assert result.end.character == 8
+
+
+def test_interpreter_line_range_clamps_out_of_range_lines():
+    lines = analysis._Lines("say 1\nsay 2\n")
+
+    # A line number below 1 maps to the first source line.
+    first = lines.line_range(0)
+    assert first.start.line == 0
+    assert first.end.line == 0
+
+    # A line number beyond the document maps to the last source line.
+    last = lines.line_range(99)
+    assert last.start.line == 2
+    assert last.start.character == 0
+    assert last.end.line == 2
+    assert last.end.character == 0
